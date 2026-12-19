@@ -136,8 +136,8 @@ npm run dev
 | `POST` | `/api/auth/logout` | Đăng xuất, xóa HttpOnly Cookie |
 | `PUT` | `/api/auth/password` | Đổi mật khẩu quản trị & thu hồi toàn bộ phiên cũ |
 | `GET` | `/api/cameras` | Danh sách camera (mật khẩu RTSP đã được ẩn `******`) |
-| `POST` | `/api/cameras` | Thêm camera (kiểm tra giao thức `rtsp://`, chống SSRF) |
-| `PUT` | `/api/cameras/:id` | Cập nhật camera & vùng phát hiện chuyển động |
+| `POST` | `/api/cameras` | Thêm camera (kiểm tra giao thức `rtsp://`, chống SSRF). `lens_type`: `single`/`dual`, `rotation`: `0`/`90`/`180`/`270` (camera `dual` chỉ `0`/`180`) |
+| `PUT` | `/api/cameras/:id` | Cập nhật camera (gồm `lens_type`, `rotation`) & vùng phát hiện chuyển động |
 | `DELETE` | `/api/cameras/:id` | Xóa camera |
 | `POST` | `/api/cameras/:id/webrtc` | Proxy bắt tay WebRTC SDP có xác thực tới `go2rtc` |
 | `GET` | `/api/cameras/:id/hls/:file` | Proxy phát luồng HLS có xác thực tới `go2rtc` |

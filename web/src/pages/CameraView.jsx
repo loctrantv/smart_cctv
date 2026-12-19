@@ -9,6 +9,7 @@ import {
   getEvents,
   getMediaUrl,
 } from '../utils/api';
+import { describeCameraView, isSingleLens } from '../utils/cameraView';
 import VideoPlayer from '../components/VideoPlayer';
 import { TechSelect, TechNumberInput, useTechDialog } from '../components/TechUI';
 import {
@@ -198,6 +199,11 @@ export default function CameraView() {
         ...prev,
         { x: 0.02, y: 0.52, w: 0.96, h: 0.46, loitering_seconds: 0 },
       ]);
+    } else {
+      setZones((prev) => [
+        ...prev,
+        { x: 0.02, y: 0.02, w: 0.96, h: 0.96, loitering_seconds: 0 },
+      ]);
     }
   };
 
@@ -224,6 +230,10 @@ export default function CameraView() {
       </div>
     );
   }
+
+  const isSingle = isSingleLens(camera);
+  const zoneLensSuffix = (z) =>
+    isSingle ? '' : ` (${z.y + z.h / 2 < 0.5 ? 'Mắt 1' : 'Mắt 2'})`;
 
   return (
     <div className="vms-workstation">
@@ -266,7 +276,7 @@ export default function CameraView() {
 
         {/* Dual-Lens View Selector & Action Buttons */}
         <div className="vms-strip-right">
-          {!showZoneConfig && (
+          {!showZoneConfig && !isSingle && (
             <div className="vms-btn-group">
               <button
                 type="button"
@@ -358,14 +368,16 @@ export default function CameraView() {
 
       {/* Two-Column Workstation Content */}
       <div className="vms-workstation-body">
-        <div className="vms-workstation-stage">
+        <div className={`vms-workstation-stage ${isSingle ? 'is-single' : ''}`}>
           <div
             ref={stageRef}
             className={`vms-stage-frame ${
-              showZoneConfig ? 'zone-drawing-locked' : `mode-${lensMode}`
+              showZoneConfig ? 'zone-drawing-locked' : `mode-${isSingle ? 'single' : lensMode}`
             }`}
             style={
-              showZoneConfig || lensMode === 'stacked'
+              isSingle
+                ? { '--vms-frame-ar': aspectRatio }
+                : showZoneConfig || lensMode === 'stacked'
                 ? { aspectRatio: `${aspectRatio}` }
                 : undefined
             }
@@ -375,6 +387,8 @@ export default function CameraView() {
               streamId={camera.stream_id}
               streams={camera.streams}
               cameraName={camera.name}
+              lensType={camera.lens_type}
+              rotation={camera.rotation}
               autoPlay
               muted={false}
               lensMode={lensMode}
@@ -386,10 +400,12 @@ export default function CameraView() {
             {/* Interactive Zone & Virtual Tripwire Drawing Overlay */}
             {showZoneConfig && (
               <>
-                <div className="vms-zone-lens-boundary">
-                  <span className="lens-guide-top">▲ MẮT 1 (KHUNG TRÊN: 0% – 50%)</span>
-                  <span className="lens-guide-bottom">▼ MẮT 2 (KHUNG DƯỚI: 50% – 100%)</span>
-                </div>
+                {!isSingle && (
+                  <div className="vms-zone-lens-boundary">
+                    <span className="lens-guide-top">▲ MẮT 1 (KHUNG TRÊN: 0% – 50%)</span>
+                    <span className="lens-guide-bottom">▼ MẮT 2 (KHUNG DƯỚI: 50% – 100%)</span>
+                  </div>
+                )}
 
                 <div
                   className="vms-zone-draw-surface"
@@ -462,7 +478,7 @@ export default function CameraView() {
                       ✕
                     </button>
                     <span className="vms-zone-label">
-                      Vùng #{idx + 1} ({z.y + z.h / 2 < 0.5 ? 'Mắt 1' : 'Mắt 2'})
+                      Vùng #{idx + 1}{zoneLensSuffix(z)}
                       {z.loitering_seconds > 0 ? ` · Lảng vảng ${z.loitering_seconds}s` : ''}
                     </span>
                   </div>
@@ -515,25 +531,27 @@ export default function CameraView() {
                 {drawMode === 'zone' ? (
                   <>
                     <p className="text-xs text-muted mb-3">
-                      Kéo chuột trên Mắt 1 hoặc Mắt 2 để khoanh vùng quét. Có thể đặt thời gian{' '}
+                      Kéo chuột trên {isSingle ? 'khung hình' : 'Mắt 1 hoặc Mắt 2'} để khoanh vùng quét. Có thể đặt thời gian{' '}
                       <strong>Lảng vảng (giây)</strong>: nếu đối tượng đứng trong vùng quá số giây
                       này sẽ báo động Xâm nhập.
                     </p>
                     <div className="flex gap-2 mb-3">
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm flex-1"
-                        onClick={() => addPresetLensZone('top')}
-                      >
-                        + Chọn trọn Mắt 1
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm flex-1"
-                        onClick={() => addPresetLensZone('bottom')}
-                      >
-                        + Chọn trọn Mắt 2
-                      </button>
+                      {(isSingle
+                        ? [['full', 'khung hình']]
+                        : [
+                            ['top', 'Mắt 1'],
+                            ['bottom', 'Mắt 2'],
+                          ]
+                      ).map(([lens, label]) => (
+                        <button
+                          key={lens}
+                          type="button"
+                          className="btn btn-secondary btn-sm flex-1"
+                          onClick={() => addPresetLensZone(lens)}
+                        >
+                          + Chọn trọn {label}
+                        </button>
+                      ))}
                     </div>
                   </>
                 ) : (
@@ -569,7 +587,7 @@ export default function CameraView() {
                       }}
                     >
                       <span className="text-xs font-bold">
-                        Vùng #{idx + 1} ({z.y + z.h / 2 < 0.5 ? 'Mắt 1' : 'Mắt 2'})
+                        Vùng #{idx + 1}{zoneLensSuffix(z)}
                       </span>
                       <div style={{ width: 150 }}>
                         <TechNumberInput
@@ -683,7 +701,7 @@ export default function CameraView() {
                 </div>
                 <div className="vms-kv-row">
                   <span className="text-xs text-muted">Cấu trúc khung</span>
-                  <span className="text-xs text-mono">Dual-Lens (2×16:9 / 8:9)</span>
+                  <span className="text-xs text-mono">{describeCameraView(camera)}</span>
                 </div>
                 <div className="vms-kv-row">
                   <span className="text-xs text-muted">Vùng cấm / Hàng rào ảo</span>

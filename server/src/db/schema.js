@@ -63,6 +63,8 @@ function initDatabase(dbPath) {
       location TEXT DEFAULT '',
       notes TEXT DEFAULT '',
       detection_zone TEXT DEFAULT '',
+      lens_type TEXT DEFAULT 'dual',
+      rotation INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
     );
@@ -164,6 +166,13 @@ function initDatabase(dbPath) {
   } catch {}
   try {
     db.exec("ALTER TABLE cameras ADD COLUMN ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound'");
+  } catch {}
+  // Existing cameras keep the dual-lens behaviour they had before this setting existed
+  try {
+    db.exec("ALTER TABLE cameras ADD COLUMN lens_type TEXT DEFAULT 'dual'");
+  } catch {}
+  try {
+    db.exec("ALTER TABLE cameras ADD COLUMN rotation INTEGER DEFAULT 0");
   } catch {}
 
   // Seed initial admin user from environment variables if no user exists

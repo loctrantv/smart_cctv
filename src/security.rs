@@ -147,6 +147,21 @@ pub fn validate_detection_zone(input: &serde_json::Value) -> Result<String, Stri
     }
 }
 
+/// Validate the lens layout & clockwise rotation of a camera stream.
+/// Dual-lens frames can only be flipped (0/180): a quarter turn would break the lens split.
+pub fn validate_camera_view(lens_type: &str, rotation: i64) -> Result<(), String> {
+    if !matches!(lens_type, "single" | "dual") {
+        return Err("Loại camera phải là 'single' (1 mắt) hoặc 'dual' (2 mắt)".to_string());
+    }
+    if !matches!(rotation, 0 | 90 | 180 | 270) {
+        return Err("Góc xoay phải là 0, 90, 180 hoặc 270 độ".to_string());
+    }
+    if lens_type == "dual" && !matches!(rotation, 0 | 180) {
+        return Err("Camera 2 mắt chỉ hỗ trợ góc xoay 0 hoặc 180 độ".to_string());
+    }
+    Ok(())
+}
+
 /// Validate tripwire lines configuration
 pub fn validate_tripwire_config(input: &serde_json::Value) -> Result<String, String> {
     if input.is_null() {

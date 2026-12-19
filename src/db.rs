@@ -59,6 +59,10 @@ pub struct CameraRow {
     pub detection_zone: String,
     pub tripwire_config: String,
     pub ai_tasks: String,
+    /// "dual" (2 lenses in one frame) | "single"
+    pub lens_type: String,
+    /// Clockwise rotation (0 | 90 | 180 | 270) applied to the raw stream for display & AI
+    pub rotation: i64,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -160,6 +164,8 @@ impl Database {
               detection_zone TEXT DEFAULT '',
               tripwire_config TEXT DEFAULT '',
               ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound',
+              lens_type TEXT DEFAULT 'dual',
+              rotation INTEGER DEFAULT 0,
               created_at TEXT DEFAULT (datetime('now')),
               updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -246,6 +252,9 @@ impl Database {
             "ALTER TABLE cameras ADD COLUMN ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound'",
             [],
         );
+        // Existing cameras keep the dual-lens behaviour they had before this setting existed
+        let _ = conn.execute("ALTER TABLE cameras ADD COLUMN lens_type TEXT DEFAULT 'dual'", []);
+        let _ = conn.execute("ALTER TABLE cameras ADD COLUMN rotation INTEGER DEFAULT 0", []);
 
         // Seed admin account if users table is empty
         let user_count: i64 = conn
@@ -386,7 +395,8 @@ impl Database {
                        COALESCE(c.ai_tasks, 'motion,person,face,plate,sound'),
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
-                       (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today
+                       (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
+                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0)
                 FROM cameras c
                 ORDER BY c.created_at DESC
             "#;
@@ -411,6 +421,8 @@ impl Database {
                         updated_at: r.get(15)?,
                         active_recordings: r.get(16)?,
                         events_today: r.get(17)?,
+                        lens_type: r.get(18)?,
+                        rotation: r.get(19)?,
                     })
                 }) {
                     for item in rows.flatten() {
@@ -431,7 +443,8 @@ impl Database {
                        COALESCE(c.ai_tasks, 'motion,person,face,plate,sound'),
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
-                       (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today
+                       (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
+                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0)
                 FROM cameras c
                 WHERE c.id = ?1
             "#;
@@ -455,6 +468,8 @@ impl Database {
                     updated_at: r.get(15)?,
                     active_recordings: r.get(16)?,
                     events_today: r.get(17)?,
+                    lens_type: r.get(18)?,
+                    rotation: r.get(19)?,
                 })
             })
             .optional()

@@ -2587,6 +2587,58 @@ a {
   container-type: size;
 }
 
+/* Single-lens cameras: frame box sized to the displayed (rotated) ratio, so AI boxes match the pixels */
+.vms-single-frame-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  container-type: size;
+}
+
+.vms-single-frame {
+  position: relative;
+  flex-shrink: 0;
+  width: min(100cqw, calc(100cqh * var(--vms-frame-ar, 1.7778)));
+  aspect-ratio: var(--vms-frame-ar, 1.7778);
+  overflow: hidden;
+  container-type: size;
+}
+
+.vms-single-frame video {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100cqw;
+  height: 100cqh;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  transform: translate(-50%, -50%);
+}
+
+.rot-180 .vms-single-frame video {
+  transform: translate(-50%, -50%) rotate(180deg);
+}
+
+.rot-90 .vms-single-frame video,
+.rot-270 .vms-single-frame video {
+  width: 100cqh;
+  height: 100cqw;
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+
+.rot-270 .vms-single-frame video {
+  transform: translate(-50%, -50%) rotate(270deg);
+}
+
+/* Dual-lens cameras mounted upside down: flip the whole frame, then crop each lens as usual */
+.rot-180 .vms-stacked-stage video,
+.rot-180 .vms-crop-box video {
+  transform: rotate(180deg);
+}
+
 /* 16:9 Precision Crop Box for Dual-Lens Stream (both Vertical 8:9 and Horizontal 32:9) */
 .vms-crop-box {
   position: relative;
@@ -2908,6 +2960,17 @@ a {
   width: auto;
   height: 100%;
   max-width: 100%;
+}
+
+/* Single-lens zone drawing: fit the frame ratio in both directions to keep the overlay aligned */
+.vms-workstation-stage.is-single {
+  container-type: size;
+}
+
+.vms-workstation-stage.is-single .vms-stage-frame.zone-drawing-locked {
+  width: min(100cqw, calc(100cqh * var(--vms-frame-ar)));
+  height: auto;
+  aspect-ratio: var(--vms-frame-ar);
 }
 
 .vms-workstation-sidebar {
@@ -5585,6 +5648,35 @@ textarea {
   .vms-player-root.hud-hidden .vms-lens-tag {
     opacity: 0;
     pointer-events: none !important;
+  }
+}
+
+/* Single-lens cameras on mobile / tablet: height follows the displayed frame ratio */
+@media (max-width: 900px) {
+  .vms-matrix-cell .vms-player-root.lens-mode-single,
+  .vms-stage-frame .vms-player-root.lens-mode-single,
+  .playback-video-wrapper.nvr-pro-player-shell .vms-player-root.lens-mode-single {
+    flex: none;
+    width: 100%;
+    height: auto;
+    max-height: 68dvh;
+    aspect-ratio: var(--vms-frame-ar, 1.7778);
+  }
+
+  .vms-workstation-stage.is-single {
+    flex: none;
+    width: 100%;
+    height: auto;
+    container-type: inline-size;
+  }
+
+  .vms-workstation-stage.is-single .vms-stage-frame {
+    height: auto;
+  }
+
+  .vms-workstation-stage.is-single .vms-stage-frame.zone-drawing-locked {
+    width: min(100%, calc(68dvh * var(--vms-frame-ar)));
+    max-height: none;
   }
 }
 

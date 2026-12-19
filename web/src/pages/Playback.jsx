@@ -6,6 +6,7 @@ import {
   deleteRecording,
   getMediaUrl,
 } from '../utils/api';
+import { captureRotatedFrame, getDisplayRatio, isSingleLens } from '../utils/cameraView';
 import { format } from 'date-fns';
 import { TechSelect, TechDatePicker, TechSlider, useTechDialog } from '../components/TechUI';
 import {
@@ -103,6 +104,7 @@ export default function Playback() {
   const [selectedDate, setSelectedDate] = useState(format(new Date(), 'yyyy-MM-dd'));
   const [timeline, setTimeline] = useState({ recordings: [], events: [] });
   const [currentRecording, setCurrentRecording] = useState(null);
+  const [playingCameraId, setPlayingCameraId] = useState(null); // camera that owns currentRecording
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
 
@@ -118,7 +120,12 @@ export default function Playback() {
   const [visibleCount, setVisibleCount] = useState(30); // Incremental list rendering
 
   // Dual-Lens Playback View Mode ('split' | 'stacked' | 'top' | 'bottom')
-  const [lensMode, setLensMode] = useState('split');
+  const [selectedLensMode, setLensMode] = useState('split');
+  // Keep the layout of the clip on screen even after another channel is picked in the dropdown
+  const viewCamera = cameras.find((c) => c.id === playingCameraId) || selectedCamera;
+  const isSingle = isSingleLens(viewCamera);
+  const rotation = viewCamera?.rotation || 0;
+  const lensMode = isSingle ? 'single' : selectedLensMode;
   const [hoverTimeLabel, setHoverTimeLabel] = useState(null);
   const [hoverPct, setHoverPct] = useState(0);
 
@@ -127,6 +134,7 @@ export default function Playback() {
   const secondaryVideoRef = useRef(null);
   const seekTimeRef = useRef(null);
   const currentVideoIdRef = useRef(null);
+  const isLoadingClipRef = useRef(false); // playRecording() is about to set the video src itself
   const clipProgressRef = useRef(null);
   const isScrubbingClipRef = useRef(false);
 
@@ -186,6 +194,18 @@ export default function Playback() {
     syncSecondaryPlayback();
   }, [lensMode, playing, speed, currentRecording, syncSecondaryPlayback]);
 
+  // Switching view mode can remount <video> without its src: reload the clip where it was.
+  // Declared after the sync effect so the secondary video clones the stream instead of downloading it.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentRecording || isLoadingClipRef.current || v.getAttribute('src')) return;
+    seekTimeRef.current = clipCurrentTime;
+    v.src = getRecordingStreamUrl(currentRecording.id);
+    if (playing) v.play().catch(() => {});
+    // Only a view mode change remounts the element; the other values are read as of that moment
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lensMode]);
+
   useEffect(() => {
     if (!currentRecording) {
       setCursorPct(null);
@@ -193,6 +213,7 @@ export default function Playback() {
       setClipDuration(0);
       setClipBufferedPct(0);
       setAspectRatio(8 / 9);
+      setPlayingCameraId(null);
     }
   }, [currentRecording]);
 
@@ -316,11 +337,14 @@ export default function Playback() {
       } else {
         currentVideoIdRef.current = rec.id;
         setCurrentRecording(rec);
+        setPlayingCameraId(selectedCamera?.id ?? null);
         setPlaying(true);
         setClipCurrentTime(seekSeconds);
         setClipDuration(rec.duration_seconds || 0);
         seekTimeRef.current = seekSeconds;
+        isLoadingClipRef.current = true;
         setTimeout(() => {
+          isLoadingClipRef.current = false;
           if (secondaryVideoRef.current) {
             secondaryVideoRef.current.srcObject = null;
           }
@@ -334,7 +358,7 @@ export default function Playback() {
         }, 50);
       }
     },
-    [speed, currentRecording, isMuted, volume, applySeekToPrimary]
+    [speed, currentRecording, selectedCamera, isMuted, volume, applySeekToPrimary]
   );
 
   // Seamless auto-advance to next segment when current segment ends
@@ -370,7 +394,7 @@ export default function Playback() {
       v.muted = isMuted;
       v.volume = volume;
       if (v.videoWidth && v.videoHeight) {
-        setAspectRatio(v.videoWidth / v.videoHeight);
+        setAspectRatio(getDisplayRatio(v.videoWidth, v.videoHeight, rotation));
       }
       syncSecondaryPlayback();
     }
@@ -527,29 +551,30 @@ export default function Playback() {
   const handlePlaybackSnapshot = () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
+    const frame = captureRotatedFrame(video, rotation);
+    const vw = frame.width;
+    const vh = frame.height;
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
 
     if (lensMode === 'top') {
       canvas.width = vw;
       canvas.height = Math.floor(vh / 2);
-      ctx.drawImage(video, 0, 0, vw, canvas.height, 0, 0, vw, canvas.height);
+      ctx.drawImage(frame, 0, 0, vw, canvas.height, 0, 0, vw, canvas.height);
     } else if (lensMode === 'bottom') {
       canvas.width = vw;
       canvas.height = Math.floor(vh / 2);
-      ctx.drawImage(video, 0, canvas.height, vw, canvas.height, 0, 0, vw, canvas.height);
+      ctx.drawImage(frame, 0, canvas.height, vw, canvas.height, 0, 0, vw, canvas.height);
     } else if (lensMode === 'split') {
       const halfH = Math.floor(vh / 2);
       canvas.width = vw * 2;
       canvas.height = halfH;
-      ctx.drawImage(video, 0, 0, vw, halfH, 0, 0, vw, halfH);
-      ctx.drawImage(video, 0, halfH, vw, halfH, vw, 0, vw, halfH);
+      ctx.drawImage(frame, 0, 0, vw, halfH, 0, 0, vw, halfH);
+      ctx.drawImage(frame, 0, halfH, vw, halfH, vw, 0, vw, halfH);
     } else {
       canvas.width = vw;
       canvas.height = vh;
-      ctx.drawImage(video, 0, 0, vw, vh);
+      ctx.drawImage(frame, 0, 0, vw, vh);
     }
 
     const link = document.createElement('a');
@@ -875,36 +900,38 @@ export default function Playback() {
 
         {/* Dual-Lens Playback View Selector */}
         <div className="vms-strip-right">
-          <div className="vms-btn-group" title="Chế độ xem lại cho Camera 2 mắt">
-            <button
-              type="button"
-              className={`vms-strip-btn ${lensMode === 'split' ? 'active' : ''}`}
-              onClick={() => setLensMode('split')}
-            >
-              <Columns size={13} /> <span>Tách Ngang 2 Mắt</span>
-            </button>
-            <button
-              type="button"
-              className={`vms-strip-btn ${lensMode === 'stacked' ? 'active' : ''}`}
-              onClick={() => setLensMode('stacked')}
-            >
-              <Rows size={13} /> <span>Kép Dọc (8:9)</span>
-            </button>
-            <button
-              type="button"
-              className={`vms-strip-btn ${lensMode === 'top' ? 'active' : ''}`}
-              onClick={() => setLensMode('top')}
-            >
-              <ArrowUpSquare size={13} /> <span>Mắt 1 (Trên)</span>
-            </button>
-            <button
-              type="button"
-              className={`vms-strip-btn ${lensMode === 'bottom' ? 'active' : ''}`}
-              onClick={() => setLensMode('bottom')}
-            >
-              <ArrowDownSquare size={13} /> <span>Mắt 2 (Dưới)</span>
-            </button>
-          </div>
+          {!isSingle && (
+            <div className="vms-btn-group" title="Chế độ xem lại cho Camera 2 mắt">
+              <button
+                type="button"
+                className={`vms-strip-btn ${lensMode === 'split' ? 'active' : ''}`}
+                onClick={() => setLensMode('split')}
+              >
+                <Columns size={13} /> <span>Tách Ngang 2 Mắt</span>
+              </button>
+              <button
+                type="button"
+                className={`vms-strip-btn ${lensMode === 'stacked' ? 'active' : ''}`}
+                onClick={() => setLensMode('stacked')}
+              >
+                <Rows size={13} /> <span>Kép Dọc (8:9)</span>
+              </button>
+              <button
+                type="button"
+                className={`vms-strip-btn ${lensMode === 'top' ? 'active' : ''}`}
+                onClick={() => setLensMode('top')}
+              >
+                <ArrowUpSquare size={13} /> <span>Mắt 1 (Trên)</span>
+              </button>
+              <button
+                type="button"
+                className={`vms-strip-btn ${lensMode === 'bottom' ? 'active' : ''}`}
+                onClick={() => setLensMode('bottom')}
+              >
+                <ArrowDownSquare size={13} /> <span>Mắt 2 (Dưới)</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -928,11 +955,25 @@ export default function Playback() {
 
                 {/* Video Viewport (Dual-Lens Split / Stacked / Top / Bottom) */}
                 <div
-                  className={`vms-player-root lens-mode-${lensMode}`}
+                  className={`vms-player-root lens-mode-${lensMode} rot-${rotation}`}
                   onClick={togglePlayPause}
-                  style={{ cursor: 'pointer' }}
+                  style={{ cursor: 'pointer', '--vms-frame-ar': aspectRatio }}
                 >
-                  {lensMode === 'split' ? (
+                  {isSingle ? (
+                    <div className="vms-single-frame-stage">
+                      <div className="vms-single-frame">
+                        <video
+                          ref={videoRef}
+                          playsInline
+                          onEnded={handleVideoEnded}
+                          onLoadedMetadata={handleLoadedMetadata}
+                          onTimeUpdate={handleTimeUpdate}
+                          onPlay={() => setPlaying(true)}
+                          onPause={() => setPlaying(false)}
+                        />
+                      </div>
+                    </div>
+                  ) : lensMode === 'split' ? (
                     <div className="vms-dual-split-grid">
                       <div className="vms-split-pane">
                         <span className="vms-lens-tag">MẮT 1 (TRÊN - 16:9)</span>

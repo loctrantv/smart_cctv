@@ -4,6 +4,7 @@ const {
   validateRtspUrl,
   maskRtspUrl,
   validateDetectionZone,
+  validateCameraView,
 } = require('../utils/security');
 
 const router = express.Router();
@@ -64,6 +65,8 @@ router.get('/:id', (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const { name, rtsp_url, location, notes } = req.body || {};
+    const lensType = req.body?.lens_type ?? 'dual';
+    const rotation = req.body?.rotation ?? 0;
     if (!name || typeof name !== 'string' || !name.trim() || !rtsp_url) {
       return res.status(400).json({ error: 'Vui lòng nhập tên camera và RTSP URL' });
     }
@@ -74,14 +77,19 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ error: rtspCheck.error });
     }
 
+    const viewCheck = validateCameraView(lensType, rotation);
+    if (!viewCheck.valid) {
+      return res.status(400).json({ error: viewCheck.error });
+    }
+
     const id = uuidv4();
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'camera';
     const stream_id = `cam_${slug}_${id.slice(0, 6)}`;
 
     req.db
       .prepare(`
-        INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -89,7 +97,9 @@ router.post('/', async (req, res) => {
         stream_id,
         rtspCheck.url,
         typeof location === 'string' ? location.trim().slice(0, 200) : '',
-        typeof notes === 'string' ? notes.trim().slice(0, 500) : ''
+        typeof notes === 'string' ? notes.trim().slice(0, 500) : '',
+        lensType,
+        rotation
       );
 
     await req.go2rtcClient.addStream(stream_id, rtspCheck.url);
@@ -146,6 +156,13 @@ router.put('/:id', async (req, res) => {
       validatedZone = zoneCheck.value;
     }
 
+    const nextLensType = req.body?.lens_type ?? camera.lens_type ?? 'dual';
+    const nextRotation = req.body?.rotation ?? camera.rotation ?? 0;
+    const viewCheck = validateCameraView(nextLensType, nextRotation);
+    if (!viewCheck.valid) {
+      return res.status(400).json({ error: viewCheck.error });
+    }
+
     const nextEnabled = enabled !== undefined ? (enabled ? 1 : 0) : null;
     const nextRecordEnabled = record_enabled !== undefined ? (record_enabled ? 1 : 0) : null;
     const nextDetectionEnabled = detection_enabled !== undefined ? (detection_enabled ? 1 : 0) : null;
@@ -179,6 +196,8 @@ router.put('/:id', async (req, res) => {
           detection_zone = COALESCE(?, detection_zone),
           tripwire_config = COALESCE(?, tripwire_config),
           ai_tasks = COALESCE(?, ai_tasks),
+          lens_type = ?,
+          rotation = ?,
           updated_at = datetime('now')
         WHERE id = ?
       `)
@@ -194,6 +213,8 @@ router.put('/:id', async (req, res) => {
         validatedZone,
         nextTripwire,
         nextAiTasks,
+        nextLensType,
+        nextRotation,
         req.params.id
       );
 
@@ -210,14 +231,17 @@ router.put('/:id', async (req, res) => {
       req.recordingManager.stopRecording(req.params.id);
     }
 
-    // Handle detection state changes (or refresh camera config in worker if zone changed)
+    // Handle detection state changes (or refresh camera config in worker if zone/rotation changed)
     if (nextDetectionEnabled === 1 && !camera.detection_enabled) {
       req.detectionWorker.startDetection(updated);
       req.detectionWorker.refreshSoundDetectionForCamera(updated);
     } else if (nextDetectionEnabled === 0 && camera.detection_enabled) {
       req.detectionWorker.stopDetection(req.params.id);
       req.detectionWorker.stopSoundDetection(req.params.id);
-    } else if (updated.detection_enabled && validatedZone !== null) {
+    } else if (
+      updated.detection_enabled &&
+      (validatedZone !== null || nextRotation !== camera.rotation)
+    ) {
       req.detectionWorker.updateCameraConfig(updated);
     }
 

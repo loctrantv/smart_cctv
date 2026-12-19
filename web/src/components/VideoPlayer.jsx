@@ -15,6 +15,7 @@ import {
   Scan,
 } from 'lucide-react';
 import { resolveStreamUrl } from '../utils/api';
+import { captureRotatedFrame, getDisplayRatio } from '../utils/cameraView';
 import { useApp } from '../App';
 
 /**
@@ -24,12 +25,16 @@ import { useApp } from '../App';
  *   - 'split'   : Side-by-Side horizontal 2x16:9 (Top Lens on Left, Bottom Lens on Right) sharing 1 MediaStream
  *   - 'top'     : Crop & zoom Top Lens (0% - 50% Y) into a standard 16:9 viewport
  *   - 'bottom'  : Crop & zoom Bottom Lens (50% - 100% Y) into a standard 16:9 viewport
+ * Cameras with `lensType="single"` ignore `lensMode` and always show their whole frame.
+ * `rotation` (clockwise degrees) is applied to the video before any lens cropping.
  */
 export default function VideoPlayer({
   cameraId,
   streamId,
   streams,
   cameraName = '',
+  lensType = 'dual',
+  rotation = 0,
   autoPlay = true,
   muted: initialMuted = true,
   compact = false,
@@ -147,7 +152,10 @@ export default function VideoPlayer({
 
   // Uncontrolled or controlled lensMode
   const [internalLensMode, setInternalLensMode] = useState(defaultLensMode);
-  const activeLensMode = lockStacked
+  const isSingle = lensType === 'single';
+  const activeLensMode = isSingle
+    ? 'single'
+    : lockStacked
     ? 'stacked'
     : controlledLensMode !== undefined
     ? controlledLensMode
@@ -251,12 +259,16 @@ export default function VideoPlayer({
         isDualLens: isVerticalDual || isHorizontalDual,
         dualOrientation: isHorizontalDual ? 'horizontal' : 'vertical',
       });
-      if (onAspectRatioChange) {
-        onAspectRatioChange(ratio);
-      }
     }
     syncVideos();
   };
+
+  // Ratio of the frame as displayed; also re-reported when the rotation is changed live
+  const displayRatio =
+    videoMeta.width > 0 ? getDisplayRatio(videoMeta.width, videoMeta.height, rotation) : null;
+  useEffect(() => {
+    if (displayRatio && onAspectRatioChange) onAspectRatioChange(displayRatio);
+  }, [displayRatio, onAspectRatioChange]);
 
   useEffect(() => {
     if (!webrtcStreamPath || !hlsStreamPath || !streamId) return;
@@ -468,18 +480,19 @@ export default function VideoPlayer({
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
+    const frame = captureRotatedFrame(video, rotation);
+    const vw = frame.width;
+    const vh = frame.height;
 
     if (activeLensMode === 'top') {
       canvas.width = vw;
       canvas.height = Math.floor(vh / 2);
-      ctx.drawImage(video, 0, 0, vw, Math.floor(vh / 2), 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(frame, 0, 0, vw, Math.floor(vh / 2), 0, 0, canvas.width, canvas.height);
     } else if (activeLensMode === 'bottom') {
       canvas.width = vw;
       canvas.height = Math.floor(vh / 2);
       ctx.drawImage(
-        video,
+        frame,
         0,
         Math.floor(vh / 2),
         vw,
@@ -494,12 +507,12 @@ export default function VideoPlayer({
       const halfH = Math.floor(vh / 2);
       canvas.width = vw * 2;
       canvas.height = halfH;
-      ctx.drawImage(video, 0, 0, vw, halfH, 0, 0, vw, halfH);
-      ctx.drawImage(video, 0, halfH, vw, halfH, vw, 0, vw, halfH);
+      ctx.drawImage(frame, 0, 0, vw, halfH, 0, 0, vw, halfH);
+      ctx.drawImage(frame, 0, halfH, vw, halfH, vw, 0, vw, halfH);
     } else {
       canvas.width = vw;
       canvas.height = vh;
-      ctx.drawImage(video, 0, 0, vw, vh);
+      ctx.drawImage(frame, 0, 0, vw, vh);
     }
 
     // Watermark timestamp
@@ -600,7 +613,7 @@ export default function VideoPlayer({
 
   const renderLiveAiBoxes = (targetView) => {
     if (!showAiBoxes || !liveBoxes || liveBoxes.length === 0) return null;
-    // targetView: 'stacked' (full 0..1 Y), 'top' (0..0.5 Y mapped to 0..1), 'bottom' (0.5..1.0 Y mapped to 0..1)
+    // targetView: 'stacked' / 'single' (full 0..1 Y), 'top' (0..0.5 Y mapped to 0..1), 'bottom' (0.5..1.0 Y mapped to 0..1)
     return liveBoxes
       .map((b, idx) => {
         if (!b || !b.w || !b.h) return null;
@@ -647,9 +660,10 @@ export default function VideoPlayer({
 
   return (
     <div
-      className={`vms-player-root lens-mode-${activeLensMode} ${zoom > 1 ? 'is-zoomed' : ''} ${
+      className={`vms-player-root lens-mode-${activeLensMode} rot-${rotation} ${zoom > 1 ? 'is-zoomed' : ''} ${
         hudVisible ? 'hud-visible' : 'hud-hidden'
       }`}
+      style={displayRatio ? { '--vms-frame-ar': displayRatio } : undefined}
       onWheel={handleWheelZoom}
       onMouseEnter={revealHud}
       onMouseMove={handleRootMouseMove}
@@ -683,8 +697,24 @@ export default function VideoPlayer({
         </div>
       )}
 
-      {/* Dual-Lens Viewport Rendering */}
-      {activeLensMode === 'split' ? (
+      {/* Viewport Rendering */}
+      {isSingle ? (
+        <div
+          className="vms-single-frame-stage"
+          style={{ transform: zoomTransform, transformOrigin: 'center center' }}
+        >
+          <div className="vms-single-frame">
+            <video
+              ref={videoRef}
+              autoPlay={autoPlay}
+              muted={isMuted}
+              playsInline
+              onLoadedMetadata={handleLoadedMetadata}
+            />
+            {renderLiveAiBoxes('single')}
+          </div>
+        </div>
+      ) : activeLensMode === 'split' ? (
         <div
           className="vms-dual-split-grid"
           style={{ transform: zoomTransform, transformOrigin: 'center center' }}
@@ -779,44 +809,46 @@ export default function VideoPlayer({
       {showControls && !lockStacked && (
         <div className="vms-player-hud-bar" onClick={(e) => e.stopPropagation()}>
           {/* 4 Dual-Lens Mode Buttons */}
-          <div className="vms-lens-switcher" title="Chế độ hiển thị Camera 2 mắt">
-            <button
-              type="button"
-              className={`vms-hud-btn ${activeLensMode === 'stacked' ? 'active' : ''}`}
-              onClick={() => setLensMode('stacked')}
-              title="Kép Dọc (Xem cả 2 mắt trên/dưới 8:9)"
-            >
-              <Rows size={13} />
-              {!compact && <span>2 Mắt Dọc</span>}
-            </button>
-            <button
-              type="button"
-              className={`vms-hud-btn ${activeLensMode === 'split' ? 'active' : ''}`}
-              onClick={() => setLensMode('split')}
-              title="Tách Ngang (Mắt trên bên trái, Mắt dưới bên phải - 2x16:9)"
-            >
-              <Columns size={13} />
-              {!compact && <span>Tách Ngang</span>}
-            </button>
-            <button
-              type="button"
-              className={`vms-hud-btn ${activeLensMode === 'top' ? 'active' : ''}`}
-              onClick={() => setLensMode('top')}
-              title="Chỉ xem Mắt 1 (Khung trên 16:9)"
-            >
-              <ArrowUpSquare size={13} />
-              <span>Mắt 1</span>
-            </button>
-            <button
-              type="button"
-              className={`vms-hud-btn ${activeLensMode === 'bottom' ? 'active' : ''}`}
-              onClick={() => setLensMode('bottom')}
-              title="Chỉ xem Mắt 2 (Khung dưới 16:9)"
-            >
-              <ArrowDownSquare size={13} />
-              <span>Mắt 2</span>
-            </button>
-          </div>
+          {!isSingle && (
+            <div className="vms-lens-switcher" title="Chế độ hiển thị Camera 2 mắt">
+              <button
+                type="button"
+                className={`vms-hud-btn ${activeLensMode === 'stacked' ? 'active' : ''}`}
+                onClick={() => setLensMode('stacked')}
+                title="Kép Dọc (Xem cả 2 mắt trên/dưới 8:9)"
+              >
+                <Rows size={13} />
+                {!compact && <span>2 Mắt Dọc</span>}
+              </button>
+              <button
+                type="button"
+                className={`vms-hud-btn ${activeLensMode === 'split' ? 'active' : ''}`}
+                onClick={() => setLensMode('split')}
+                title="Tách Ngang (Mắt trên bên trái, Mắt dưới bên phải - 2x16:9)"
+              >
+                <Columns size={13} />
+                {!compact && <span>Tách Ngang</span>}
+              </button>
+              <button
+                type="button"
+                className={`vms-hud-btn ${activeLensMode === 'top' ? 'active' : ''}`}
+                onClick={() => setLensMode('top')}
+                title="Chỉ xem Mắt 1 (Khung trên 16:9)"
+              >
+                <ArrowUpSquare size={13} />
+                <span>Mắt 1</span>
+              </button>
+              <button
+                type="button"
+                className={`vms-hud-btn ${activeLensMode === 'bottom' ? 'active' : ''}`}
+                onClick={() => setLensMode('bottom')}
+                title="Chỉ xem Mắt 2 (Khung dưới 16:9)"
+              >
+                <ArrowDownSquare size={13} />
+                <span>Mắt 2</span>
+              </button>
+            </div>
+          )}
 
           {/* Audio, Live AI Bounding Box HUD Toggle, Snapshot & Digital Zoom Controls */}
           <div className="vms-media-tools">

@@ -36,6 +36,7 @@ import {
   MapPin,
 } from 'lucide-react';
 import VideoPlayer from '../components/VideoPlayer';
+import CameraViewFields from '../components/CameraViewFields';
 import { TechInput, useTechDialog } from '../components/TechUI';
 
 /**
@@ -459,6 +460,8 @@ export default function Dashboard() {
                       streamId={camera.stream_id}
                       streams={camera.streams}
                       cameraName={camera.name}
+                      lensType={camera.lens_type}
+                      rotation={camera.rotation}
                       autoPlay
                       muted
                       compact={currentLayout.capacity >= 4}
@@ -576,7 +579,13 @@ export default function Dashboard() {
 
 function AddCameraModal({ onClose, onAdded }) {
   const { showToast } = useTechDialog();
-  const [form, setForm] = useState({ name: '', rtsp_url: '', location: '' });
+  const [form, setForm] = useState({
+    name: '',
+    rtsp_url: '',
+    location: '',
+    lens_type: 'dual',
+    rotation: 0,
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -632,7 +641,7 @@ function AddCameraModal({ onClose, onAdded }) {
             <TechInput
               label="Tên Kênh Camera *"
               icon={Camera}
-              placeholder="VD: Camera Sân Trước (2 Mắt)"
+              placeholder="VD: Camera Sân Trước"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
               autoFocus
@@ -652,6 +661,7 @@ function AddCameraModal({ onClose, onAdded }) {
               value={form.location}
               onChange={(e) => setForm({ ...form, location: e.target.value })}
             />
+            <CameraViewFields form={form} onChange={setForm} />
           </div>
           <div className="tech-confirm-footer">
             <button type="button" className="tech-btn tech-btn-ghost" onClick={onClose}>

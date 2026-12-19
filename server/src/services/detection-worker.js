@@ -4,6 +4,13 @@ const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const { validateDetectionZone } = require('../utils/security');
 
+// FFmpeg filters for each clockwise camera rotation
+const ROTATE_FILTERS = {
+  90: 'transpose=1',
+  180: 'hflip,vflip',
+  270: 'transpose=2',
+};
+
 /**
  * Lightweight Detection Worker
  * Periodically captures snapshots and runs motion/bounding-box detection & night sound detection.
@@ -176,7 +183,10 @@ class DetectionWorker {
       const snapPath = path.join(snapDir, snapName);
 
       // Strictly validate detection_zone coordinates to prevent FFmpeg filter injection
-      let cropArgs = null;
+      // Zones are drawn on the rotated frame, so rotate before cropping
+      const rotateFilter = ROTATE_FILTERS[camera.rotation] || '';
+      let cropArgs = rotateFilter ? { vf: rotateFilter } : null;
+      const rotatePrefix = rotateFilter ? `${rotateFilter},` : '';
       if (camera.detection_zone) {
         const zoneCheck = validateDetectionZone(camera.detection_zone);
         if (zoneCheck.valid && zoneCheck.value) {
@@ -184,11 +194,11 @@ class DetectionWorker {
           if (Array.isArray(zones) && zones.length === 1) {
             const z = zones[0];
             cropArgs = {
-              vf: `crop=in_w*${z.w.toFixed(3)}:in_h*${z.h.toFixed(3)}:in_w*${z.x.toFixed(3)}:in_h*${z.y.toFixed(3)}`,
+              vf: `${rotatePrefix}crop=in_w*${z.w.toFixed(3)}:in_h*${z.h.toFixed(3)}:in_w*${z.x.toFixed(3)}:in_h*${z.y.toFixed(3)}`,
             };
           } else if (Array.isArray(zones) && zones.length > 1) {
             const cropFilters = zones.map((z, idx) => {
-              return `[0:v]crop=in_w*${z.w.toFixed(3)}:in_h*${z.h.toFixed(3)}:in_w*${z.x.toFixed(3)}:in_h*${z.y.toFixed(3)},scale=320:180[c${idx}]`;
+              return `[0:v]${rotatePrefix}crop=in_w*${z.w.toFixed(3)}:in_h*${z.h.toFixed(3)}:in_w*${z.x.toFixed(3)}:in_h*${z.y.toFixed(3)},scale=320:180[c${idx}]`;
             });
             const inputs = zones.map((_, idx) => `[c${idx}]`).join('');
             cropArgs = {

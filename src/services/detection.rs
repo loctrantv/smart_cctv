@@ -688,6 +688,7 @@ impl DetectionEngine {
             let mut last_event_time = Instant::now() - Duration::from_secs(60);
             let mut jpeg_api_backoff_until = Instant::now();
             let mut logged_first_frame = false;
+            let mut last_rotation = camera.rotation;
 
             loop {
                 let interval_ms = engine
@@ -715,6 +716,11 @@ impl DetectionEngine {
                 };
                 if fresh_cam.enabled == 0 || fresh_cam.detection_enabled == 0 {
                     break;
+                }
+                if fresh_cam.rotation != last_rotation {
+                    // The previous thumbnail has another orientation: diffing it would fake motion
+                    last_rotation = fresh_cam.rotation;
+                    prev_gray_thumb = None;
                 }
 
                 engine
@@ -932,6 +938,15 @@ impl DetectionEngine {
         let Ok(dyn_img) = image::load_from_memory(jpeg_bytes) else {
             return (prev_gray_thumb, false, None);
         };
+        // Rotate first so AI sees upright subjects and zones, boxes & snapshots all share
+        // the coordinate system of the frame the user sees.
+        let dyn_img = match camera.rotation {
+            90 => dyn_img.rotate90(),
+            180 => dyn_img.rotate180(),
+            270 => dyn_img.rotate270(),
+            _ => dyn_img,
+        };
+        let is_single_lens = camera.lens_type == "single";
         let rgb_img = dyn_img.to_rgb8();
 
         // Parse configured zones & tripwires
@@ -942,7 +957,7 @@ impl DetectionEngine {
 
         // 2. Fast Luma Frame-Differencing + Motion Centroid Bounding Box in RAM (< 0.15ms)
         let (motion_diff_score, motion_bbox) =
-            compute_frame_motion_diff(&dyn_img, &mut prev_gray_thumb, &zones);
+            compute_frame_motion_diff(&dyn_img, &mut prev_gray_thumb, &zones, is_single_lens);
 
         let conf_thresh = self
             .db
@@ -974,7 +989,11 @@ impl DetectionEngine {
         // 3. YOLOv8n Dual-Lens Object Detection (Person / Vehicle / Animal)
         if any_object_ai {
             if self.yolo.is_loaded() {
-                let raw_detections = self.yolo.detect_dual_lens(&rgb_img, conf_thresh);
+                let raw_detections = if is_single_lens {
+                    self.yolo.detect_single_lens(&rgb_img, conf_thresh)
+                } else {
+                    self.yolo.detect_dual_lens(&rgb_img, conf_thresh)
+                };
                 let detections: Vec<_> = raw_detections
                     .into_iter()
                     .filter(|d| match d.category.as_str() {
@@ -1129,10 +1148,10 @@ impl DetectionEngine {
                 // Reject full-screen exposure/lighting shifts (area > 40% of single lens)
                 if mw * mh <= 0.22 {
                     let conf = (motion_diff_score * 18.0).clamp(0.55, 0.96);
-                    let lens_tag = if lens_id == 1 {
-                        "Chuyển động (Mắt 1)"
-                    } else {
-                        "Chuyển động (Mắt 2)"
+                    let lens_tag = match lens_id {
+                        1 => "Chuyển động (Mắt 1)",
+                        2 => "Chuyển động (Mắt 2)",
+                        _ => "Chuyển động",
                     };
 
                     live_boxes_json.push(json!({
@@ -1467,10 +1486,12 @@ fn draw_ai_bounding_box(
 /// Divides the 160x180 (8:9 Dual-Lens) frame into 16x18 macro-blocks (10x10 px each),
 /// filters out isolated noise/wind/leaves, and extracts the tightest dominant cluster
 /// within a single lens (Top Lens 0..9 or Bottom Lens 9..18) so the box never spans wide!
+/// With `is_single_lens` the whole frame is treated as one lens (reported as lens 0).
 fn compute_frame_motion_diff(
     dyn_img: &DynamicImage,
     prev_gray: &mut Option<Vec<u8>>,
     zones: &[DetectionZone],
+    is_single_lens: bool,
 ) -> (f64, Option<(f64, f64, f64, f64, u8)>) {
     let gw = 160usize;
     let gh = 180usize;
@@ -1490,7 +1511,9 @@ fn compute_frame_motion_diff(
             for y in 0..gh {
                 let ny = y as f64 / gh as f64;
                 // Ignore camera OSD clock/title bars at top/bottom of each lens
-                let in_osd_band = (ny < 0.06) || (ny > 0.45 && ny < 0.56) || (ny > 0.95);
+                let in_osd_band = (ny < 0.06)
+                    || (!is_single_lens && ny > 0.45 && ny < 0.56)
+                    || (ny > 0.95);
                 if in_osd_band {
                     continue;
                 }
@@ -1540,8 +1563,13 @@ fn compute_frame_motion_diff(
 
     // Restrict cluster growth strictly to the same lens as the seed cell (0..9 or 9..18)
     // and within a localized 5x4 neighborhood around the core movement so the box is tight!
-    let lens_id: u8 = if seed_cy < 9 { 1 } else { 2 };
-    let (cy_min_bound, cy_max_bound) = if lens_id == 1 { (0, 8) } else { (9, 17) };
+    let (lens_id, cy_min_bound, cy_max_bound): (u8, usize, usize) = if is_single_lens {
+        (0, 0, bh_cells - 1)
+    } else if seed_cy < 9 {
+        (1, 0, 8)
+    } else {
+        (2, 9, 17)
+    };
 
     let mut min_cx = seed_cx;
     let mut max_cx = seed_cx;

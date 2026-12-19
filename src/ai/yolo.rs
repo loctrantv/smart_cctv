@@ -107,6 +107,16 @@ impl YoloDetector {
         Ok(())
     }
 
+    /// Runs YOLOv8 once on the whole frame. For cameras configured as single-lens, whatever
+    /// their aspect ratio (a portrait stream must not be mistaken for a stacked dual-lens one).
+    pub fn detect_single_lens(&self, img: &RgbImage, conf_threshold: f32) -> Vec<DetectedObject> {
+        let (width, height) = img.dimensions();
+        if !self.is_loaded() || width < 64 || height < 64 {
+            return Vec::new();
+        }
+        self.infer_single_view(&DynamicImage::ImageRgb8(img.clone()), conf_threshold, 0)
+    }
+
     /// Automatically splits a Dual-Lens 8:9 frame into Top 16:9 (Lens 1) and Bottom 16:9 (Lens 2)
     /// in RAM (Zero-copy view) and runs YOLOv8 inference on each lens so aspect ratio is never distorted!
     pub fn detect_dual_lens(&self, img: &RgbImage, conf_threshold: f32) -> Vec<DetectedObject> {

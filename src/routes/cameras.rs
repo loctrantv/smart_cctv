@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::{
     db::CameraRow,
     security::{
-        mask_rtsp_url, validate_detection_zone, validate_rtsp_url, validate_tripwire_config,
+        mask_rtsp_url, validate_camera_view, validate_detection_zone, validate_rtsp_url,
+        validate_tripwire_config,
     },
     services::go2rtc::Go2RtcClient,
     AppState,
@@ -38,6 +39,8 @@ fn format_camera_for_client(cam: &CameraRow, go2rtc: &Go2RtcClient) -> Value {
         "detection_zone": cam.detection_zone,
         "tripwire_config": cam.tripwire_config,
         "ai_tasks": cam.ai_tasks,
+        "lens_type": cam.lens_type,
+        "rotation": cam.rotation,
         "created_at": cam.created_at,
         "updated_at": cam.updated_at,
         "active_recordings": cam.active_recordings,
@@ -75,6 +78,8 @@ pub struct CreateCameraRequest {
     pub rtsp_url: Option<String>,
     pub location: Option<String>,
     pub notes: Option<String>,
+    pub lens_type: Option<String>,
+    pub rotation: Option<i64>,
 }
 
 pub async fn create_camera_handler(
@@ -99,6 +104,12 @@ pub async fn create_camera_handler(
         }
     };
 
+    let lens_type = body.lens_type.unwrap_or_else(|| "dual".to_string());
+    let rotation = body.rotation.unwrap_or(0);
+    if let Err(msg) = validate_camera_view(&lens_type, rotation) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+    }
+
     let clean_name: String = name.chars().take(100).collect();
     let id = Uuid::new_v4().to_string();
     let slug: String = clean_name
@@ -118,8 +129,8 @@ pub async fn create_camera_handler(
 
     let insert_res = state.db.with_conn(|conn| {
         conn.execute(
-            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, clean_name, stream_id, valid_rtsp, location, notes],
+            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, clean_name, stream_id, valid_rtsp, location, notes, lens_type, rotation],
         )
     });
 
@@ -195,6 +206,18 @@ pub async fn update_camera_handler(
         }
     }
 
+    let next_lens_type = match body.get("lens_type") {
+        None | Some(Value::Null) => camera.lens_type.clone(),
+        Some(v) => v.as_str().unwrap_or_default().to_string(),
+    };
+    let next_rotation = match body.get("rotation") {
+        None | Some(Value::Null) => camera.rotation,
+        Some(v) => v.as_i64().unwrap_or(-1),
+    };
+    if let Err(msg) = validate_camera_view(&next_lens_type, next_rotation) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+    }
+
     let next_name = body
         .get("name")
         .and_then(|v| v.as_str())
@@ -243,8 +266,10 @@ pub async fn update_camera_handler(
               detection_zone = COALESCE(?8, detection_zone),
               tripwire_config = COALESCE(?9, tripwire_config),
               ai_tasks = COALESCE(?10, ai_tasks),
+              lens_type = ?11,
+              rotation = ?12,
               updated_at = datetime('now')
-            WHERE id = ?11
+            WHERE id = ?13
             "#,
             params![
                 next_name,
@@ -257,6 +282,8 @@ pub async fn update_camera_handler(
                 validated_zone,
                 validated_tripwire,
                 next_ai_tasks,
+                next_lens_type,
+                next_rotation,
                 id
             ],
         );

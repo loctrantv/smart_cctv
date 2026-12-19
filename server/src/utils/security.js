@@ -125,6 +125,23 @@ function validateDetectionZone(zoneInput) {
 }
 
 /**
+ * Validate the lens layout & clockwise rotation of a camera stream.
+ * Dual-lens frames can only be flipped (0/180): a quarter turn would break the lens split.
+ */
+function validateCameraView(lensType, rotation) {
+  if (!['single', 'dual'].includes(lensType)) {
+    return { valid: false, error: "Loại camera phải là 'single' (1 mắt) hoặc 'dual' (2 mắt)" };
+  }
+  if (![0, 90, 180, 270].includes(rotation)) {
+    return { valid: false, error: 'Góc xoay phải là 0, 90, 180 hoặc 270 độ' };
+  }
+  if (lensType === 'dual' && ![0, 180].includes(rotation)) {
+    return { valid: false, error: 'Camera 2 mắt chỉ hỗ trợ góc xoay 0 hoặc 180 độ' };
+  }
+  return { valid: true };
+}
+
+/**
  * Safely resolve a file inside a base directory and prevent Path Traversal (../)
  */
 function resolveSafePath(baseDir, relativeTarget) {
@@ -180,6 +197,7 @@ module.exports = {
   validateRtspUrl,
   maskRtspUrl,
   validateDetectionZone,
+  validateCameraView,
   resolveSafePath,
   detectImageType,
 };

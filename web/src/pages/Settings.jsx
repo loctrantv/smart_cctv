@@ -14,6 +14,8 @@ import {
   runAiVideoTest,
   getMediaUrl,
 } from '../utils/api';
+import { describeCameraView, remapAiRegions } from '../utils/cameraView';
+import CameraViewFields from '../components/CameraViewFields';
 import { useApp } from '../App';
 import {
   TechInput,
@@ -57,7 +59,13 @@ export default function SettingsPage() {
 
   // Inline Camera Edit State
   const [editingCamId, setEditingCamId] = useState(null);
-  const [camForm, setCamForm] = useState({ name: '', location: '', rtsp_url: '' });
+  const [camForm, setCamForm] = useState({
+    name: '',
+    location: '',
+    rtsp_url: '',
+    lens_type: 'dual',
+    rotation: 0,
+  });
   const [camSaving, setCamSaving] = useState(false);
 
   // Password change state
@@ -181,20 +189,25 @@ export default function SettingsPage() {
       name: cam.name || '',
       location: cam.location || '',
       rtsp_url: '',
+      lens_type: cam.lens_type || 'dual',
+      rotation: cam.rotation || 0,
     });
   };
 
-  const handleSaveCameraEdit = async (camId) => {
+  const handleSaveCameraEdit = async (cam) => {
     setCamSaving(true);
     try {
       const payload = {
         name: camForm.name,
         location: camForm.location,
+        lens_type: camForm.lens_type,
+        rotation: camForm.rotation,
+        ...remapAiRegions(cam, camForm.rotation),
       };
       if (camForm.rtsp_url && camForm.rtsp_url.trim()) {
         payload.rtsp_url = camForm.rtsp_url.trim();
       }
-      await updateCamera(camId, payload);
+      await updateCamera(cam.id, payload);
       setEditingCamId(null);
       const updatedList = await getCameras();
       setCameras(updatedList);
@@ -365,6 +378,7 @@ export default function SettingsPage() {
                                 setCamForm({ ...camForm, rtsp_url: e.target.value })
                               }
                             />
+                            <CameraViewFields form={camForm} onChange={setCamForm} />
                             <div className="flex justify-end gap-2">
                               <button
                                 type="button"
@@ -377,7 +391,7 @@ export default function SettingsPage() {
                                 type="button"
                                 className="tech-btn tech-btn-primary"
                                 disabled={camSaving}
-                                onClick={() => handleSaveCameraEdit(cam.id)}
+                                onClick={() => handleSaveCameraEdit(cam)}
                               >
                                 <Check size={13} /> {camSaving ? 'Đang lưu...' : 'Lưu thay đổi'}
                               </button>
@@ -394,6 +408,9 @@ export default function SettingsPage() {
                                 {cam.location && (
                                   <span className="text-xs text-muted">· {cam.location}</span>
                                 )}
+                                <span className="text-xs text-muted">
+                                  · {describeCameraView(cam)}
+                                </span>
                               </div>
                               <div className="text-xs text-muted text-mono mt-1 truncate">
                                 {cam.rtsp_url}
