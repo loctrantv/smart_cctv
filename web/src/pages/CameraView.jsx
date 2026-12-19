@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   getCamera,
@@ -10,8 +10,11 @@ import {
   getMediaUrl,
 } from '../utils/api';
 import { describeCameraView, isSingleLens } from '../utils/cameraView';
+import { boundsOf, parseRegions, rectPoints, serializeRegions } from '../utils/regions';
 import VideoPlayer from '../components/VideoPlayer';
-import { TechSelect, TechNumberInput, useTechDialog } from '../components/TechUI';
+import CameraAiFields from '../components/CameraAiFields';
+import { RegionOverlay, RegionPanel, useRegionEditor } from '../components/RegionEditor';
+import { TechSelect, useTechDialog } from '../components/TechUI';
 import {
   ArrowLeft,
   Video,
@@ -26,16 +29,18 @@ import {
   ArrowDownSquare,
   AlertTriangle,
   Check,
-  Trash2,
-  GitCommit,
-  Square,
   Camera,
 } from 'lucide-react';
+
+const aiConfigOf = (camera) => ({
+  ai_tasks: camera?.ai_tasks || '',
+  motion_sensitivity: camera?.motion_sensitivity || 'medium',
+});
 
 export default function CameraView() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { showToast } = useTechDialog();
+  const { showToast, confirmDialog } = useTechDialog();
   const [camera, setCamera] = useState(null);
   const [allCameras, setAllCameras] = useState([]);
   const [cameraEvents, setCameraEvents] = useState([]);
@@ -43,16 +48,9 @@ export default function CameraView() {
 
   const [lensMode, setLensMode] = useState('split');
   const [showZoneConfig, setShowZoneConfig] = useState(false);
-  const [drawMode, setDrawMode] = useState('zone'); // 'zone' | 'tripwire'
-  const [zones, setZones] = useState([]);
-  const [tripwires, setTripwires] = useState([]);
-  const [activeZone, setActiveZone] = useState(null);
-  const [activeLine, setActiveLine] = useState(null);
+  const regionEditor = useRegionEditor();
+  const [aiConfig, setAiConfig] = useState(aiConfigOf(null));
   const [aspectRatio, setAspectRatio] = useState(8 / 9);
-
-  const stageRef = useRef(null);
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [startPos, setStartPos] = useState(null);
 
   const fetchCameraData = useCallback(async () => {
     try {
@@ -64,35 +62,7 @@ export default function CameraView() {
       setCamera(data);
       setAllCameras(list || []);
       setCameraEvents(evts?.events || []);
-
-      if (data.detection_zone) {
-        if (data.detection_zone.startsWith('[')) {
-          try {
-            setZones(JSON.parse(data.detection_zone));
-          } catch {
-            setZones([]);
-          }
-        } else {
-          const parts = data.detection_zone.split(',').map(Number);
-          if (parts.length === 4) {
-            setZones([{ x: parts[0], y: parts[1], w: parts[2], h: parts[3], loitering_seconds: 0 }]);
-          } else {
-            setZones([]);
-          }
-        }
-      } else {
-        setZones([]);
-      }
-
-      if (data.tripwire_config && data.tripwire_config.startsWith('[')) {
-        try {
-          setTripwires(JSON.parse(data.tripwire_config));
-        } catch {
-          setTripwires([]);
-        }
-      } else {
-        setTripwires([]);
-      }
+      setShowZoneConfig(false);
     } catch {
       navigate('/');
     } finally {
@@ -104,106 +74,52 @@ export default function CameraView() {
     fetchCameraData();
   }, [fetchCameraData]);
 
-  const getCoordinates = (e, rect) => {
-    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-    return {
-      x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
-    };
-  };
+  const loadRegions = regionEditor.load;
+  useEffect(() => {
+    loadRegions(parseRegions(camera));
+    setAiConfig(aiConfigOf(camera));
+    // Only when another camera is shown or its saved configuration changes, not on every refresh
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    loadRegions,
+    camera?.id,
+    camera?.detection_zone,
+    camera?.tripwire_config,
+    camera?.ai_tasks,
+    camera?.motion_sensitivity,
+  ]);
 
-  const handleStart = (e) => {
-    if (!showZoneConfig || !stageRef.current) return;
-    const rect = stageRef.current.getBoundingClientRect();
-    const pos = getCoordinates(e, rect);
-    setIsDrawing(true);
-    setStartPos(pos);
+  const currentAiPayload = { ...serializeRegions(regionEditor.doc), ...aiConfig };
+  const isAiConfigDirty =
+    JSON.stringify(currentAiPayload) !==
+    JSON.stringify({ ...serializeRegions(parseRegions(camera)), ...aiConfigOf(camera) });
 
-    if (drawMode === 'zone') {
-      setActiveZone({ x: pos.x, y: pos.y, w: 0.01, h: 0.01, loitering_seconds: 0 });
-    } else {
-      setActiveLine({
-        id: `tw_${Date.now()}`,
-        name: `Rào ảo #${tripwires.length + 1}`,
-        x1: pos.x,
-        y1: pos.y,
-        x2: pos.x,
-        y2: pos.y,
-        direction: 'both',
+  const closeAiConfig = async () => {
+    if (isAiConfigDirty) {
+      const ok = await confirmDialog({
+        title: 'BỎ THAY ĐỔI',
+        message: 'Các vùng và tùy chọn AI vừa sửa chưa được lưu. Bỏ các thay đổi này?',
+        confirmText: 'Bỏ thay đổi',
+        cancelText: 'Tiếp tục sửa',
       });
+      if (!ok) return;
     }
+    regionEditor.load(parseRegions(camera));
+    setAiConfig(aiConfigOf(camera));
+    setShowZoneConfig(false);
   };
 
-  const handleMove = (e) => {
-    if (!isDrawing || !startPos || !stageRef.current) return;
-    if (e.cancelable) e.preventDefault();
-
-    const rect = stageRef.current.getBoundingClientRect();
-    const pos = getCoordinates(e, rect);
-
-    if (drawMode === 'zone') {
-      const x = Math.min(startPos.x, pos.x);
-      const y = Math.min(startPos.y, pos.y);
-      const w = Math.max(0.01, Math.abs(startPos.x - pos.x));
-      const h = Math.max(0.01, Math.abs(startPos.y - pos.y));
-      setActiveZone({ x, y, w, h, loitering_seconds: 0 });
-    } else if (activeLine) {
-      setActiveLine({ ...activeLine, x2: pos.x, y2: pos.y });
-    }
-  };
-
-  const handleEnd = () => {
-    if (isDrawing) {
-      if (drawMode === 'zone' && activeZone && activeZone.w > 0.02 && activeZone.h > 0.02) {
-        setZones((prev) => [...prev, activeZone]);
-      } else if (drawMode === 'tripwire' && activeLine) {
-        const dist = Math.hypot(activeLine.x2 - activeLine.x1, activeLine.y2 - activeLine.y1);
-        if (dist > 0.03) {
-          setTripwires((prev) => [...prev, activeLine]);
-        }
-      }
-    }
-    setIsDrawing(false);
-    setStartPos(null);
-    setActiveZone(null);
-    setActiveLine(null);
-  };
-
-  const handleSaveZoneAndTripwires = async () => {
+  const saveAiConfig = async () => {
     try {
-      await updateCamera(camera.id, {
-        detection_zone: JSON.stringify(zones),
-        tripwire_config: JSON.stringify(tripwires),
-      });
+      await updateCamera(camera.id, currentAiPayload);
+      setCamera(await getCamera(id));
       setShowZoneConfig(false);
-      const updated = await getCamera(id);
-      setCamera(updated);
-      showToast('Đã lưu cấu hình Vùng cấm & Hàng rào ảo AI!', 'success');
+      showToast('Đã lưu vùng giám sát & tùy chọn AI của camera!', 'success');
     } catch (err) {
       showToast(
         'Không thể lưu cấu hình AI: ' + (err.response?.data?.error || err.message),
         'error'
       );
-    }
-  };
-
-  const addPresetLensZone = (whichLens) => {
-    if (whichLens === 'top') {
-      setZones((prev) => [
-        ...prev,
-        { x: 0.02, y: 0.02, w: 0.96, h: 0.46, loitering_seconds: 0 },
-      ]);
-    } else if (whichLens === 'bottom') {
-      setZones((prev) => [
-        ...prev,
-        { x: 0.02, y: 0.52, w: 0.96, h: 0.46, loitering_seconds: 0 },
-      ]);
-    } else {
-      setZones((prev) => [
-        ...prev,
-        { x: 0.02, y: 0.02, w: 0.96, h: 0.96, loitering_seconds: 0 },
-      ]);
     }
   };
 
@@ -232,8 +148,17 @@ export default function CameraView() {
   }
 
   const isSingle = isSingleLens(camera);
-  const zoneLensSuffix = (z) =>
-    isSingle ? '' : ` (${z.y + z.h / 2 < 0.5 ? 'Mắt 1' : 'Mắt 2'})`;
+  const zoneLensSuffix = (z) => {
+    if (isSingle) return '';
+    const { y, h } = boundsOf(z.points);
+    return ` (${y + h / 2 < 0.5 ? 'Mắt 1' : 'Mắt 2'})`;
+  };
+  const zonePresets = isSingle
+    ? [{ label: 'khung hình', points: rectPoints([0, 0], [1, 1]) }]
+    : [
+        { label: 'Mắt 1', points: rectPoints([0, 0], [1, 0.5]) },
+        { label: 'Mắt 2', points: rectPoints([0, 0.5], [1, 1]) },
+      ];
 
   return (
     <div className="vms-workstation">
@@ -346,11 +271,11 @@ export default function CameraView() {
           <button
             type="button"
             className={`btn btn-sm ${showZoneConfig ? 'btn-danger' : 'btn-secondary'}`}
-            onClick={() => setShowZoneConfig(!showZoneConfig)}
+            onClick={() => (showZoneConfig ? closeAiConfig() : setShowZoneConfig(true))}
             id="toggle-zone-config"
           >
             <Settings size={14} />{' '}
-            {showZoneConfig ? 'Đóng Vẽ Vùng / Rào Ảo' : 'Vùng Cấm & Hàng Rào Ảo'}
+            {showZoneConfig ? 'Đóng Vùng & AI' : 'Vùng & AI'}
           </button>
 
           <button
@@ -370,7 +295,6 @@ export default function CameraView() {
       <div className="vms-workstation-body">
         <div className={`vms-workstation-stage ${isSingle ? 'is-single' : ''}`}>
           <div
-            ref={stageRef}
             className={`vms-stage-frame ${
               showZoneConfig ? 'zone-drawing-locked' : `mode-${isSingle ? 'single' : lensMode}`
             }`}
@@ -397,7 +321,7 @@ export default function CameraView() {
               onAspectRatioChange={setAspectRatio}
             />
 
-            {/* Interactive Zone & Virtual Tripwire Drawing Overlay */}
+            {/* Zone & tripwire drawing overlay */}
             {showZoneConfig && (
               <>
                 {!isSingle && (
@@ -407,94 +331,7 @@ export default function CameraView() {
                   </div>
                 )}
 
-                <div
-                  className="vms-zone-draw-surface"
-                  onMouseDown={handleStart}
-                  onMouseMove={handleMove}
-                  onMouseUp={handleEnd}
-                  onMouseLeave={handleEnd}
-                  onTouchStart={handleStart}
-                  onTouchMove={handleMove}
-                  onTouchEnd={handleEnd}
-                />
-
-                {/* SVG Overlay for Virtual Tripwire Lines (ByteTrack Line Crossing) */}
-                <svg
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    width: '100%',
-                    height: '100%',
-                    zIndex: 17,
-                    pointerEvents: 'none',
-                  }}
-                >
-                  {tripwires.map((tw) => (
-                    <g key={tw.id}>
-                      <line
-                        x1={`${tw.x1 * 100}%`}
-                        y1={`${tw.y1 * 100}%`}
-                        x2={`${tw.x2 * 100}%`}
-                        y2={`${tw.y2 * 100}%`}
-                        stroke="#00ff88"
-                        strokeWidth="3"
-                        strokeDasharray="6 4"
-                      />
-                      <circle cx={`${tw.x1 * 100}%`} cy={`${tw.y1 * 100}%`} r="5" fill="#00d4ff" />
-                      <circle cx={`${tw.x2 * 100}%`} cy={`${tw.y2 * 100}%`} r="5" fill="#ff3b30" />
-                    </g>
-                  ))}
-                  {isDrawing && activeLine && (
-                    <line
-                      x1={`${activeLine.x1 * 100}%`}
-                      y1={`${activeLine.y1 * 100}%`}
-                      x2={`${activeLine.x2 * 100}%`}
-                      y2={`${activeLine.y2 * 100}%`}
-                      stroke="#00d4ff"
-                      strokeWidth="3"
-                    />
-                  )}
-                </svg>
-
-                {zones.map((z, idx) => (
-                  <div
-                    key={idx}
-                    className="vms-zone-box"
-                    style={{
-                      left: `${z.x * 100}%`,
-                      top: `${z.y * 100}%`,
-                      width: `${z.w * 100}%`,
-                      height: `${z.h * 100}%`,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="vms-zone-remove-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setZones((prev) => prev.filter((_, i) => i !== idx));
-                      }}
-                    >
-                      ✕
-                    </button>
-                    <span className="vms-zone-label">
-                      Vùng #{idx + 1}{zoneLensSuffix(z)}
-                      {z.loitering_seconds > 0 ? ` · Lảng vảng ${z.loitering_seconds}s` : ''}
-                    </span>
-                  </div>
-                ))}
-
-                {isDrawing && activeZone && (
-                  <div
-                    className="vms-zone-box drawing"
-                    style={{
-                      left: `${activeZone.x * 100}%`,
-                      top: `${activeZone.y * 100}%`,
-                      width: `${activeZone.w * 100}%`,
-                      height: `${activeZone.h * 100}%`,
-                    }}
-                  />
-                )}
+                <RegionOverlay editor={regionEditor} zoneSuffix={zoneLensSuffix} />
               </>
             )}
           </div>
@@ -506,179 +343,41 @@ export default function CameraView() {
             <div className="card mb-3" style={{ borderColor: 'var(--accent)' }}>
               <div className="card-header">
                 <span className="font-bold text-sm" style={{ color: 'var(--accent)' }}>
-                  Cấu Hình Vùng Cấm & Hàng Rào Ảo AI
+                  Vùng Giám Sát & AI Của Camera
                 </span>
               </div>
               <div className="card-body" style={{ padding: 14 }}>
-                {/* Tool Selector: Zone vs Tripwire */}
-                <div className="vms-btn-group w-full mb-3">
-                  <button
-                    type="button"
-                    className={`vms-strip-btn flex-1 ${drawMode === 'zone' ? 'active' : ''}`}
-                    onClick={() => setDrawMode('zone')}
-                  >
-                    <Square size={13} /> <span>Vẽ Vùng Quét / Lảng Vảng</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`vms-strip-btn flex-1 ${drawMode === 'tripwire' ? 'active' : ''}`}
-                    onClick={() => setDrawMode('tripwire')}
-                  >
-                    <GitCommit size={13} /> <span>Vẽ Hàng Rào Ảo (Line)</span>
-                  </button>
-                </div>
-
-                {drawMode === 'zone' ? (
-                  <>
-                    <p className="text-xs text-muted mb-3">
-                      Kéo chuột trên {isSingle ? 'khung hình' : 'Mắt 1 hoặc Mắt 2'} để khoanh vùng quét. Có thể đặt thời gian{' '}
-                      <strong>Lảng vảng (giây)</strong>: nếu đối tượng đứng trong vùng quá số giây
-                      này sẽ báo động Xâm nhập.
-                    </p>
-                    <div className="flex gap-2 mb-3">
-                      {(isSingle
-                        ? [['full', 'khung hình']]
-                        : [
-                            ['top', 'Mắt 1'],
-                            ['bottom', 'Mắt 2'],
-                          ]
-                      ).map(([lens, label]) => (
-                        <button
-                          key={lens}
-                          type="button"
-                          className="btn btn-secondary btn-sm flex-1"
-                          onClick={() => addPresetLensZone(lens)}
-                        >
-                          + Chọn trọn {label}
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-xs text-muted mb-3">
-                    Kéo chuột để kẻ một vạch <strong>Hàng rào ảo (Điểm A xanh → Điểm B đỏ)</strong>.
-                    Thuật toán ByteTrack sẽ báo động khi Người hoặc Xe vượt qua vạch này.
+                {!camera.detection_enabled && (
+                  <p className="text-xs mb-3" style={{ color: 'var(--warning)' }}>
+                    AI của camera này đang tắt. Bấm <strong>Bật AI</strong> để cấu hình có hiệu lực.
                   </p>
                 )}
-
-                {/* Zones List with Loitering Timer Input */}
-                <div className="text-xs font-bold mb-2 flex justify-between">
-                  <span>Vùng quét & Xâm nhập ({zones.length})</span>
-                  {zones.length > 0 && (
-                    <button
-                      type="button"
-                      className="text-xs"
-                      style={{ color: 'var(--danger)', background: 'none', border: 'none', cursor: 'pointer' }}
-                      onClick={() => setZones([])}
-                    >
-                      Xóa hết vùng
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-col gap-2 mb-3">
-                  {zones.map((z, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center justify-between gap-2 p-2"
-                      style={{
-                        background: 'var(--bg-input)',
-                        borderRadius: 6,
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      <span className="text-xs font-bold">
-                        Vùng #{idx + 1}{zoneLensSuffix(z)}
-                      </span>
-                      <div style={{ width: 150 }}>
-                        <TechNumberInput
-                          size="sm"
-                          value={z.loitering_seconds || 0}
-                          min={0}
-                          max={600}
-                          step={5}
-                          unit="s"
-                          onChange={(val) => {
-                            const num = parseInt(val, 10) || 0;
-                            setZones((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, loitering_seconds: num } : item
-                              )
-                            );
-                          }}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Tripwire Lines List with Direction Selector */}
-                <div className="text-xs font-bold mb-2 flex justify-between">
-                  <span>Hàng rào ảo ByteTrack ({tripwires.length})</span>
-                  {tripwires.length > 0 && (
-                    <button
-                      type="button"
-                      className="text-xs"
-                      style={{ color: 'var(--danger)', background: 'none', border: 'none', cursor: 'pointer' }}
-                      onClick={() => setTripwires([])}
-                    >
-                      Xóa hết rào
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-col gap-2">
-                  {tripwires.map((tw, idx) => (
-                    <div
-                      key={tw.id}
-                      className="flex items-center justify-between gap-2 p-2"
-                      style={{
-                        background: 'var(--bg-input)',
-                        borderRadius: 6,
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      <span className="text-xs font-bold" style={{ color: 'var(--success)' }}>
-                        {tw.name}
-                      </span>
-                      <TechSelect
-                        size="sm"
-                        value={tw.direction}
-                        onChange={(dir) => {
-                          setTripwires((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, direction: dir } : item))
-                          );
-                        }}
-                        options={[
-                          { value: 'both', label: 'Cả 2 chiều' },
-                          { value: 'a_to_b', label: 'Chiều A → B' },
-                          { value: 'b_to_a', label: 'Chiều B → A' },
-                        ]}
-                      />
-                      <button
-                        type="button"
-                        className="btn-icon"
-                        style={{ width: 22, height: 22, color: 'var(--danger)' }}
-                        onClick={() =>
-                          setTripwires((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                <div className="text-xs font-bold mb-2">Cần phát hiện gì?</div>
+                <CameraAiFields
+                  value={aiConfig}
+                  onChange={setAiConfig}
+                  hasZones={regionEditor.doc.zones.length > 0}
+                />
+                <div className="text-xs font-bold mb-2">Khu vực giám sát</div>
+                <RegionPanel
+                  editor={regionEditor}
+                  zoneSuffix={zoneLensSuffix}
+                  presets={zonePresets}
+                />
 
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
-                    onClick={() => setShowZoneConfig(false)}
+                    onClick={closeAiConfig}
                   >
                     Hủy
                   </button>
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    onClick={handleSaveZoneAndTripwires}
+                    onClick={saveAiConfig}
+                    disabled={aiConfig.ai_tasks === 'none' || Boolean(regionEditor.draft)}
                     id="save-zone-btn"
                   >
                     <Check size={14} /> Lưu cấu hình AI
@@ -706,7 +405,7 @@ export default function CameraView() {
                 <div className="vms-kv-row">
                   <span className="text-xs text-muted">Vùng cấm / Hàng rào ảo</span>
                   <span className="text-xs font-bold">
-                    {zones.length} vùng · {tripwires.length} rào ảo
+                    {regionEditor.doc.zones.length} vùng · {regionEditor.doc.lines.length} rào ảo
                   </span>
                 </div>
                 <div className="vms-kv-row">

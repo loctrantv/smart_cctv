@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+/// A polygon (`points`) with its bounding box, or just the rectangle when there are no points
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectionZone {
     pub x: f64,
@@ -10,6 +11,29 @@ pub struct DetectionZone {
     pub h: f64,
     #[serde(default)]
     pub loitering_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f64; 2]>,
+}
+
+impl DetectionZone {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let in_box = x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h;
+        if !in_box || self.points.is_empty() {
+            return in_box;
+        }
+        // Even-odd rule: count the edges crossed by a ray going right
+        let mut inside = false;
+        let mut prev = self.points[self.points.len() - 1];
+        for &cur in &self.points {
+            if (cur[1] > y) != (prev[1] > y)
+                && x < (prev[0] - cur[0]) * (y - cur[1]) / (prev[1] - cur[1]) + cur[0]
+            {
+                inside = !inside;
+            }
+            prev = cur;
+        }
+        inside
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +130,7 @@ pub fn validate_detection_zone(input: &serde_json::Value) -> Result<String, Stri
                     w: parts[2],
                     h: parts[3],
                     loitering_seconds: 0,
+                    points: Vec::new(),
                 }]
             } else {
                 return Err("Định dạng vùng phát hiện không hợp lệ".to_string());
@@ -123,7 +148,25 @@ pub fn validate_detection_zone(input: &serde_json::Value) -> Result<String, Stri
     }
 
     let mut sanitized = Vec::with_capacity(zones.len());
-    for z in zones {
+    for mut z in zones {
+        if !z.points.is_empty() {
+            if !(3..=24).contains(&z.points.len()) {
+                return Err("Mỗi vùng phải có từ 3 đến 24 điểm".to_string());
+            }
+            if z.points.iter().flatten().any(|v| !v.is_finite()) {
+                return Err("Tọa độ vùng phát hiện phải là số thực".to_string());
+            }
+            for v in z.points.iter_mut().flatten() {
+                *v = (v.clamp(0.0, 1.0) * 10000.0).round() / 10000.0;
+            }
+            let bounds = |axis: usize| {
+                let values = || z.points.iter().map(|p| p[axis]);
+                let low = values().fold(1.0, f64::min);
+                (low, values().fold(0.0, f64::max) - low)
+            };
+            let ((x, w), (y, h)) = (bounds(0), bounds(1));
+            (z.x, z.y, z.w, z.h) = (x, y, w, h);
+        }
         if !z.x.is_finite() || !z.y.is_finite() || !z.w.is_finite() || !z.h.is_finite() {
             return Err("Tọa độ vùng phát hiện phải là số thực".to_string());
         }
@@ -137,6 +180,7 @@ pub fn validate_detection_zone(input: &serde_json::Value) -> Result<String, Stri
             w: (z.w.clamp(0.01, 1.0) * 10000.0).round() / 10000.0,
             h: (z.h.clamp(0.01, 1.0) * 10000.0).round() / 10000.0,
             loitering_seconds: z.loitering_seconds.min(600),
+            points: z.points,
         });
     }
 

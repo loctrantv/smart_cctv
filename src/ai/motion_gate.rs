@@ -60,7 +60,8 @@ impl MotionGate {
             let (x, y) = (i % GRID_W, i / GRID_W);
             let diff = value as f32 - *bg;
             *bg += diff * alpha;
-            if diff.abs() > PIXEL_DIFF && !in_osd_band(x, y, layout, osd_on_sides) {
+            let (nx, ny) = (x as f32 / GRID_W as f32, y as f32 / GRID_H as f32);
+            if diff.abs() > PIXEL_DIFF && !in_osd_band(nx, ny, layout, osd_on_sides) {
                 hits[(y / CELL) * COLS + x / CELL] += 1;
             }
         }
@@ -78,13 +79,9 @@ impl MotionGate {
     }
 }
 
-/// Clock and title bars change every second and must not count as motion
-fn in_osd_band(x: usize, y: usize, layout: LensLayout, osd_on_sides: bool) -> bool {
-    let pos = if osd_on_sides {
-        x as f32 / GRID_W as f32
-    } else {
-        y as f32 / GRID_H as f32
-    };
+/// Clock and title bars change every second and must not count as motion. `x`, `y`: 0..1
+pub fn in_osd_band(x: f32, y: f32, layout: LensLayout, osd_on_sides: bool) -> bool {
+    let pos = if osd_on_sides { x } else { y };
     !(0.06..=0.95).contains(&pos) || (layout == LensLayout::Stacked && pos > 0.45 && pos < 0.56)
 }
 

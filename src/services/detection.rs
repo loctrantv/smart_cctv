@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use chrono::{Timelike, Utc};
-use image::{imageops::FilterType, DynamicImage, RgbImage};
+use image::{DynamicImage, RgbImage};
 use rusqlite::params;
 use serde_json::json;
 use tokio::process::Command;
@@ -18,8 +18,9 @@ use uuid::Uuid;
 
 use crate::ai::{
     alpr::AlprEngine, audio_ai::classify_audio_signature, face::FaceEngine,
-    model_manager::ModelManager, motion_gate::MotionGate, tracker::MultiCameraTracker,
-    yolo::{LensLayout, YoloDetector},
+    model_manager::ModelManager, motion_gate::MotionGate, tasks::AiTasks,
+    tracker::MultiCameraTracker, yolo::{LensLayout, YoloDetector},
+    zone_motion::{MotionBox, Sensitivity, ZoneMotion},
 };
 use crate::db::{CameraRow, Database};
 use crate::security::{resolve_safe_path, DetectionZone, TripwireLine};
@@ -69,8 +70,6 @@ const IDLE_SWEEP: Duration = Duration::from_secs(10);
 const OCCUPIED_SWEEP: Duration = Duration::from_secs(5);
 /// Face & plate models are heavy and need not follow the YOLO frame rate
 const IDENTIFY_EVERY: Duration = Duration::from_secs(2);
-/// Pixel-motion events are tuned for frames this far apart
-const PIXEL_MOTION_EVERY: Duration = Duration::from_secs(2);
 /// The web UI drops live boxes after 4.5s without an update
 const LIVE_BOX_REFRESH: Duration = Duration::from_secs(2);
 
@@ -84,8 +83,7 @@ struct VisionState {
     live_boxes: [Vec<serde_json::Value>; 2],
     last_broadcast: Option<Instant>,
     last_identify: Option<Instant>,
-    motion_thumb: Option<Vec<u8>>,
-    motion_thumb_at: Option<Instant>,
+    zone_motion: ZoneMotion,
     last_event: Option<Instant>,
 }
 
@@ -113,8 +111,11 @@ impl VisionState {
 struct FramePlan {
     img: DynamicImage,
     layout: LensLayout,
+    tasks: AiTasks,
+    /// Lenses to run YOLO on
     lenses: Vec<usize>,
-    pixel_motion: Option<(f64, (f64, f64, f64, f64, u8))>,
+    /// Moving objects inside the zones, when the camera has the motion task
+    motion: Vec<MotionBox>,
 }
 
 #[derive(Clone)]
@@ -921,14 +922,16 @@ impl DetectionEngine {
             }
         };
 
-        // Single permit: several cameras never spike the CPU together or starve live streams
-        let Ok(Ok(permit)) = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.ai_semaphore.clone().acquire_owned(),
-        )
-        .await
-        else {
-            return state;
+        // Single permit: several cameras never spike the CPU together or starve live streams.
+        // Motion-only frames run no model and need not wait for the cameras that do.
+        let permit = if plan.lenses.is_empty() {
+            None
+        } else {
+            let acquire = self.ai_semaphore.clone().acquire_owned();
+            match tokio::time::timeout(Duration::from_secs(10), acquire).await {
+                Ok(Ok(permit)) => Some(permit),
+                _ => return state,
+            }
         };
 
         let cooldown_secs = self
@@ -978,13 +981,12 @@ impl DetectionEngine {
         jpeg: &[u8],
         mut state: VisionState,
     ) -> (VisionState, Option<FramePlan>) {
-        let enabled = |key: &str| self.db.get_setting(key, "1") != "0";
-        let any_object_ai = enabled("detection.person_enabled")
-            || enabled("detection.animal_enabled")
-            || enabled("detection.vehicle_enabled");
-        let motion_enabled = self.db.get_setting("detection.motion_enabled", "0") == "1";
-        if !any_object_ai && !motion_enabled {
-            return (state, None);
+        let tasks = AiTasks::for_camera(&self.db, camera);
+        if !tasks.any_object() {
+            state.live_boxes = Default::default();
+            if !tasks.motion {
+                return (state, None);
+            }
         }
 
         let Ok(img) = image::load_from_memory(jpeg) else {
@@ -998,14 +1000,13 @@ impl DetectionEngine {
             270 => img.rotate270(),
             _ => img,
         };
-        let is_single_lens = camera.lens_type == "single";
-        let layout = LensLayout::of(img.width(), img.height(), is_single_lens);
+        let layout = LensLayout::of(img.width(), img.height(), camera.lens_type == "single");
+        let osd_on_sides = camera.rotation % 180 != 0;
         let now = Instant::now();
 
         let mut lenses = Vec::new();
-        if any_object_ai {
+        if tasks.any_object() {
             if self.yolo.is_loaded() {
-                let osd_on_sides = camera.rotation % 180 != 0;
                 let moved = state.gate.update(&img, layout, osd_on_sides, now);
                 for lens in 0..layout.lens_count() {
                     if moved[lens] {
@@ -1022,20 +1023,22 @@ impl DetectionEngine {
             }
         }
 
-        let mut pixel_motion = None;
-        let motion_check_due = state
-            .motion_thumb_at
-            .map_or(true, |t| now.duration_since(t) >= PIXEL_MOTION_EVERY);
-        if motion_enabled && motion_check_due {
+        let mut motion = Vec::new();
+        if tasks.motion {
             let zones: Vec<DetectionZone> =
                 serde_json::from_str(&camera.detection_zone).unwrap_or_default();
-            state.motion_thumb_at = Some(now);
-            let (score, bbox) =
-                compute_frame_motion_diff(&img, &mut state.motion_thumb, &zones, is_single_lens);
-            pixel_motion = bbox.filter(|_| score >= 0.012).map(|b| (score, b));
+            motion = state.zone_motion.update(
+                &img,
+                &zones,
+                &camera.detection_zone,
+                layout,
+                osd_on_sides,
+                Sensitivity::parse(&camera.motion_sensitivity),
+                now,
+            );
         }
 
-        if lenses.is_empty() && pixel_motion.is_none() {
+        if lenses.is_empty() && motion.is_empty() {
             let has_boxes = state.live_boxes.iter().any(|b| !b.is_empty());
             let stale = state
                 .last_broadcast
@@ -1048,8 +1051,9 @@ impl DetectionEngine {
         let plan = FramePlan {
             img,
             layout,
+            tasks,
             lenses,
-            pixel_motion,
+            motion,
         };
         (state, Some(plan))
     }
@@ -1096,11 +1100,7 @@ impl DetectionEngine {
             .unwrap_or(0.35)
             .clamp(0.15, 0.90);
 
-        let person_enabled = self.db.get_setting("detection.person_enabled", "1") != "0";
-        let face_enabled = self.db.get_setting("detection.face_enabled", "1") != "0";
-        let animal_enabled = self.db.get_setting("detection.animal_enabled", "1") != "0";
-        let vehicle_enabled = self.db.get_setting("detection.vehicle_enabled", "1") != "0";
-        let plate_enabled = self.db.get_setting("detection.plate_enabled", "1") != "0";
+        let tasks = plan.tasks;
         let tripwire_enabled = self.db.get_setting("detection.tripwire_enabled", "1") != "0";
 
         let mut triggered_events: Vec<(
@@ -1133,9 +1133,9 @@ impl DetectionEngine {
             let detections: Vec<_> = raw_detections
                 .into_iter()
                 .filter(|d| match d.category.as_str() {
-                    "person" => person_enabled,
-                    "animal" => animal_enabled,
-                    "vehicle" => vehicle_enabled,
+                    "person" => tasks.person,
+                    "animal" => tasks.animal,
+                    "vehicle" => tasks.vehicle,
                     _ => true,
                 })
                 .collect();
@@ -1162,7 +1162,7 @@ impl DetectionEngine {
 
             // Only query known faces from SQLite when Person + Face AI is enabled AND a person was detected
             let has_person = detections.iter().any(|d| d.category == "person");
-            let known_faces = if identify && face_enabled && has_person {
+            let known_faces = if identify && tasks.face && has_person {
                 self.db.list_faces()
             } else {
                 Vec::new()
@@ -1233,7 +1233,7 @@ impl DetectionEngine {
                 // Tier 3B: If vehicle detected -> Run ALPR License Plate Recognition
                 if identify
                     && det.category == "vehicle"
-                    && plate_enabled
+                    && tasks.plate
                     && self.alpr_engine.is_loaded()
                 {
                     identified = true;
@@ -1299,40 +1299,52 @@ impl DetectionEngine {
             self.broadcast_live_boxes(camera, state, &[]);
         }
 
-        // Optional Pixel-Motion Detection (ONLY runs if user explicitly enabled `detection.motion_enabled == "1"`)
-        if triggered_events.is_empty() {
-            if let Some((motion_diff_score, (mx, my, mw, mh, lens_id))) = plan.pixel_motion {
-                // Reject full-screen exposure/lighting shifts (area > 40% of single lens)
-                if mw * mh <= 0.22 {
-                    let conf = (motion_diff_score * 18.0).clamp(0.55, 0.96);
-                    let lens_tag = match lens_id {
-                        1 => "Chuyển động (Mắt 1)",
-                        2 => "Chuyển động (Mắt 2)",
-                        _ => "Chuyển động",
-                    };
-
-                    let motion_box = json!({
+        // Motion inside the zones, reported unless an object was recognised in this frame
+        if triggered_events.is_empty() && !plan.motion.is_empty() {
+            let lens_of = |m: &MotionBox| {
+                let second = match plan.layout {
+                    LensLayout::Single => false,
+                    LensLayout::Stacked => m.y + m.h * 0.5 >= 0.5,
+                    LensLayout::SideBySide => m.x + m.w * 0.5 >= 0.5,
+                };
+                plan.layout.lens_id(second as usize)
+            };
+            let boxes: Vec<_> = plan
+                .motion
+                .iter()
+                .map(|m| {
+                    json!({
                         "type": "motion",
-                        "label": lens_tag,
-                        "confidence": conf,
-                        "x": mx,
-                        "y": my,
-                        "w": mw,
-                        "h": mh,
-                        "lens": lens_id
-                    });
-                    self.broadcast_live_boxes(camera, state, &[motion_box]);
+                        "label": "Chuyển động",
+                        "confidence": 0.55 + m.strength * 0.4,
+                        "x": m.x,
+                        "y": m.y,
+                        "w": m.w,
+                        "h": m.h,
+                        "lens": lens_of(m)
+                    })
+                })
+                .collect();
+            self.broadcast_live_boxes(camera, state, &boxes);
 
-                    triggered_events.push((
-                        "motion".to_string(),
-                        lens_tag.to_string(),
-                        conf,
-                        None,
-                        (mx, my, mw, mh),
-                        json!({ "lens": lens_id, "diff": motion_diff_score }).to_string(),
-                    ));
-                }
+            let largest = plan.motion[0];
+            let lens = lens_of(&largest);
+            let (cx, cy) = (largest.x + largest.w * 0.5, largest.y + largest.h * 0.5);
+            let mut label = "Chuyển động".to_string();
+            if let Some(i) = zones.iter().position(|z| z.contains(cx, cy)) {
+                label.push_str(&format!(" Vùng #{}", i + 1));
             }
+            if lens > 0 {
+                label.push_str(&format!(" (Mắt {})", lens));
+            }
+            triggered_events.push((
+                "motion".to_string(),
+                label,
+                0.55 + largest.strength * 0.4,
+                None,
+                (largest.x, largest.y, largest.w, largest.h),
+                json!({ "lens": lens }).to_string(),
+            ));
         }
 
         if triggered_events.is_empty() {
@@ -1586,9 +1598,7 @@ fn is_inside_zones(cx: f64, cy: f64, zones: &[DetectionZone]) -> bool {
     if zones.is_empty() {
         return true;
     }
-    zones
-        .iter()
-        .any(|z| cx >= z.x && cx <= (z.x + z.w) && cy >= z.y && cy <= (z.y + z.h))
+    zones.iter().any(|z| z.contains(cx, cy))
 }
 
 /// Draw a high-visibility 3px AI Bounding Box + 6px Corner Accents directly onto an RgbImage buffer
@@ -1643,125 +1653,6 @@ fn draw_ai_bounding_box(
             img.put_pixel((x1 + dx).min(img_w - 1), (y1 + dy).min(img_h - 1), rgb_pixel);
         }
     }
-}
-
-/// Fast Frame-Differencing motion energy & Dense Cluster Bounding Box in RAM (< 0.15ms)
-/// Divides the 160x180 (8:9 Dual-Lens) frame into 16x18 macro-blocks (10x10 px each),
-/// filters out isolated noise/wind/leaves, and extracts the tightest dominant cluster
-/// within a single lens (Top Lens 0..9 or Bottom Lens 9..18) so the box never spans wide!
-/// With `is_single_lens` the whole frame is treated as one lens (reported as lens 0).
-fn compute_frame_motion_diff(
-    dyn_img: &DynamicImage,
-    prev_gray: &mut Option<Vec<u8>>,
-    zones: &[DetectionZone],
-    is_single_lens: bool,
-) -> (f64, Option<(f64, f64, f64, f64, u8)>) {
-    let gw = 160usize;
-    let gh = 180usize;
-    let small = dyn_img
-        .resize_exact(gw as u32, gh as u32, FilterType::Triangle)
-        .to_luma8();
-    let curr: Vec<u8> = small.into_raw();
-
-    let bw_cells = 16usize; // 16 * 10 = 160
-    let bh_cells = 18usize; // 18 * 10 = 180 (0..9 = Lens 1, 9..18 = Lens 2)
-    let mut cell_hits = vec![0u16; bw_cells * bh_cells];
-    let mut changed = 0usize;
-    let mut total_checked = 0usize;
-
-    if let Some(prev) = prev_gray.as_ref() {
-        if prev.len() == curr.len() {
-            for y in 0..gh {
-                let ny = y as f64 / gh as f64;
-                // Ignore camera OSD clock/title bars at top/bottom of each lens
-                let in_osd_band = (ny < 0.06)
-                    || (!is_single_lens && ny > 0.45 && ny < 0.56)
-                    || (ny > 0.95);
-                if in_osd_band {
-                    continue;
-                }
-
-                for x in 0..gw {
-                    let nx = x as f64 / gw as f64;
-                    if !is_inside_zones(nx, ny, zones) {
-                        continue;
-                    }
-                    total_checked += 1;
-                    let idx = y * gw + x;
-                    let diff = (curr[idx] as i32 - prev[idx] as i32).abs();
-                    if diff > 26 {
-                        changed += 1;
-                        let cx = (x / 10).min(bw_cells - 1);
-                        let cy = (y / 10).min(bh_cells - 1);
-                        cell_hits[cy * bw_cells + cx] += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    *prev_gray = Some(curr);
-    if total_checked == 0 || changed < 25 {
-        return (0.0, None);
-    }
-
-    let score = changed as f64 / total_checked as f64;
-
-    // Find the hottest 10x10 macro-block (must have >= 30% of its 100 pixels changed)
-    let mut best_cell = None;
-    let mut best_val = 29u16;
-    for cy in 0..bh_cells {
-        for cx in 0..bw_cells {
-            let v = cell_hits[cy * bw_cells + cx];
-            if v > best_val {
-                best_val = v;
-                best_cell = Some((cx, cy));
-            }
-        }
-    }
-
-    let Some((seed_cx, seed_cy)) = best_cell else {
-        return (score, None);
-    };
-
-    // Restrict cluster growth strictly to the same lens as the seed cell (0..9 or 9..18)
-    // and within a localized 5x4 neighborhood around the core movement so the box is tight!
-    let (lens_id, cy_min_bound, cy_max_bound): (u8, usize, usize) = if is_single_lens {
-        (0, 0, bh_cells - 1)
-    } else if seed_cy < 9 {
-        (1, 0, 8)
-    } else {
-        (2, 9, 17)
-    };
-
-    let mut min_cx = seed_cx;
-    let mut max_cx = seed_cx;
-    let mut min_cy = seed_cy;
-    let mut max_cy = seed_cy;
-
-    for cy in cy_min_bound..=cy_max_bound {
-        if (cy as i32 - seed_cy as i32).abs() > 3 {
-            continue;
-        }
-        for cx in 0..bw_cells {
-            if (cx as i32 - seed_cx as i32).abs() > 3 {
-                continue;
-            }
-            if cell_hits[cy * bw_cells + cx] >= 22 {
-                min_cx = min_cx.min(cx);
-                max_cx = max_cx.max(cx);
-                min_cy = min_cy.min(cy);
-                max_cy = max_cy.max(cy);
-            }
-        }
-    }
-
-    let bx = (min_cx as f64 / bw_cells as f64).clamp(0.0, 0.94);
-    let by = (min_cy as f64 / bh_cells as f64).clamp(0.0, 0.94);
-    let bw = (((max_cx - min_cx + 1) as f64) / bw_cells as f64).clamp(0.06, (1.0 - bx).max(0.06));
-    let bh = (((max_cy - min_cy + 1) as f64) / bh_cells as f64).clamp(0.06, 0.48);
-
-    (score, Some((bx, by, bw, bh, lens_id)))
 }
 
 async fn measure_audio_signature(rtsp_url: &str) -> Option<(f64, f64, f64)> {

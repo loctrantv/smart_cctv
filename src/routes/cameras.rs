@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
+    ai::tasks::validate_ai_tasks,
     db::CameraRow,
     security::{
         mask_rtsp_url, validate_camera_view, validate_detection_zone, validate_rtsp_url,
@@ -39,6 +40,7 @@ fn format_camera_for_client(cam: &CameraRow, go2rtc: &Go2RtcClient) -> Value {
         "detection_zone": cam.detection_zone,
         "tripwire_config": cam.tripwire_config,
         "ai_tasks": cam.ai_tasks,
+        "motion_sensitivity": cam.motion_sensitivity,
         "lens_type": cam.lens_type,
         "rotation": cam.rotation,
         "ai_rtsp_url": mask_rtsp_url(&cam.ai_rtsp_url),
@@ -149,7 +151,7 @@ pub async fn create_camera_handler(
 
     let insert_res = state.db.with_conn(|conn| {
         conn.execute(
-            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation, ai_rtsp_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation, ai_rtsp_url, ai_tasks) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '')",
             params![id, clean_name, stream_id, valid_rtsp, location, notes, lens_type, rotation, ai_rtsp],
         )
     });
@@ -271,10 +273,23 @@ pub async fn update_camera_handler(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().chars().take(500).collect::<String>());
 
-    let next_ai_tasks = body
-        .get("ai_tasks")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().chars().take(200).collect::<String>());
+    let next_ai_tasks = match body.get("ai_tasks").and_then(|v| v.as_str()) {
+        None => None,
+        Some(raw) => match validate_ai_tasks(raw) {
+            Ok(tasks) => Some(tasks),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+            }
+        },
+    };
+    let next_sensitivity = body.get("motion_sensitivity").and_then(|v| v.as_str());
+    if next_sensitivity.is_some_and(|s| !matches!(s, "low" | "medium" | "high")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Độ nhạy chuyển động phải là low, medium hoặc high" })),
+        )
+            .into_response();
+    }
 
     let bool_to_i64 = |v: &Value| -> Option<i64> {
         if let Some(b) = v.as_bool() {
@@ -305,8 +320,9 @@ pub async fn update_camera_handler(
               lens_type = ?11,
               rotation = ?12,
               ai_rtsp_url = ?13,
+              motion_sensitivity = COALESCE(?14, motion_sensitivity),
               updated_at = datetime('now')
-            WHERE id = ?14
+            WHERE id = ?15
             "#,
             params![
                 next_name,
@@ -322,6 +338,7 @@ pub async fn update_camera_handler(
                 next_lens_type,
                 next_rotation,
                 next_ai_rtsp,
+                next_sensitivity,
                 id
             ],
         );

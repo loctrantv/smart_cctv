@@ -3031,52 +3031,181 @@ a {
   top: 4px;
 }
 
-.vms-zone-draw-surface {
+.vms-region-surface {
   position: absolute;
   inset: 0;
   z-index: 15;
   cursor: crosshair;
+  touch-action: none;
+  user-select: none;
 }
 
-.vms-zone-box {
+.vms-region-surface.tool-edit {
+  cursor: default;
+}
+
+.vms-region-surface svg {
   position: absolute;
-  border: 2px dashed #ef4444;
-  background: rgba(239, 68, 68, 0.18);
-  box-shadow: 0 0 8px rgba(239, 68, 68, 0.45);
-  border-radius: 4px;
-  z-index: 16;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
-.vms-zone-box.drawing {
-  border-style: solid;
-  background: rgba(255, 77, 77, 0.28);
+.vms-region-surface svg * {
+  vector-effect: non-scaling-stroke;
 }
 
-.vms-zone-remove-btn {
+.vms-region-surface.tool-edit [data-shape] {
+  pointer-events: all;
+  cursor: move;
+}
+
+.vms-region-outside {
+  fill: rgba(0, 0, 0, 0.45);
+}
+
+.vms-region-zone {
+  fill: rgba(239, 68, 68, 0.14);
+  stroke: #ef4444;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.vms-region-zone.selected {
+  fill: rgba(0, 212, 255, 0.16);
+  stroke: var(--accent);
+}
+
+.vms-region-line {
+  stroke: #00ff88;
+  stroke-width: 3;
+  stroke-dasharray: 6 4;
+}
+
+.vms-region-line.selected {
+  stroke: var(--accent);
+}
+
+.vms-region-line-hit {
+  stroke: transparent;
+  stroke-width: 18;
+}
+
+.vms-region-draft {
+  fill: rgba(0, 212, 255, 0.16);
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+}
+
+/* Handles: the visible dot sits inside a larger area that is easy to grab by finger */
+.vms-region-handle {
   position: absolute;
-  top: -9px;
-  right: -9px;
-  width: 18px;
-  height: 18px;
+  width: 28px;
+  height: 28px;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+}
+
+.vms-region-handle::before {
+  content: '';
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  background: #ef4444;
-  color: #fff;
-  border: none;
-  font-size: 10px;
+  background: #fff;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.7);
+}
+
+.vms-region-handle.middle {
+  width: 20px;
+  height: 20px;
+  opacity: 0.75;
+}
+
+.vms-region-handle.middle::before {
+  width: 7px;
+  height: 7px;
+  border-width: 1px;
+}
+
+.vms-region-handle.first::before {
+  background: var(--success);
+}
+
+.vms-region-end {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 0.6rem;
   font-weight: 700;
-  cursor: pointer;
-  z-index: 20;
+  line-height: 16px;
+  text-align: center;
+  color: #fff;
+  background: #0099cc;
+  pointer-events: none;
+}
+
+.vms-region-end.b {
+  background: #ff3b30;
 }
 
 .vms-zone-label {
   position: absolute;
-  bottom: 2px;
-  left: 4px;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
   background: rgba(0, 0, 0, 0.75);
   color: #fff;
   font-size: 0.65rem;
   padding: 1px 5px;
   border-radius: 3px;
+  pointer-events: none;
+}
+
+.vms-region-section {
+  margin-bottom: 14px;
+}
+
+.vms-region-row > :first-child {
+  flex: 1;
+}
+
+.vms-region-tools,
+.vms-ai-task-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.vms-ai-task-grid {
+  gap: 10px;
+  padding: 4px 2px;
+}
+
+.vms-region-tools .vms-strip-btn {
+  justify-content: center;
+  border: 1px solid var(--border);
+}
+
+.vms-region-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  cursor: pointer;
+}
+
+.vms-region-row.active {
+  border-color: var(--accent);
 }
 
 /* Timeline Hover Time Tooltip */

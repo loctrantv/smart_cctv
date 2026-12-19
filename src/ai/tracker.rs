@@ -157,7 +157,7 @@ impl MultiCameraTracker {
                 }
                 let (cx, cy) = track.curr_center;
                 for (z_idx, z) in zones.iter().enumerate() {
-                    let inside = cx >= z.x && cx <= (z.x + z.w) && cy >= z.y && cy <= (z.y + z.h);
+                    let inside = z.contains(cx, cy);
                     if inside {
                         let enter_time = *track.zone_enter_times.entry(z_idx).or_insert(now);
                         let dwell_secs = now.duration_since(enter_time).as_secs();

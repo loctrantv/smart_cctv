@@ -1,0 +1,93 @@
+import React from 'react';
+import { Activity } from 'lucide-react';
+import { TechCheckbox, TechSelect, TechSwitch } from './TechUI';
+
+const TASKS = [
+  { id: 'person', label: 'Người' },
+  { id: 'face', label: 'Khuôn mặt', needs: 'person' },
+  { id: 'vehicle', label: 'Phương tiện' },
+  { id: 'plate', label: 'Biển số', needs: 'vehicle' },
+  { id: 'animal', label: 'Động vật' },
+  { id: 'motion', label: 'Chuyển động' },
+];
+
+const SENSITIVITY_OPTIONS = [
+  { value: 'low', label: 'Thấp (ít báo nhầm)' },
+  { value: 'medium', label: 'Vừa' },
+  { value: 'high', label: 'Cao (cảnh xa, tối)' },
+];
+
+/**
+ * What the AI looks for on one camera. `value.ai_tasks` is a comma-separated list,
+ * '' = follow the global settings.
+ */
+export default function CameraAiFields({ value, onChange, hasZones }) {
+  const isGlobal = value.ai_tasks === '';
+  const tasks = value.ai_tasks.split(',').filter((t) => t && t !== 'none');
+  const setTasks = (list) => onChange({ ...value, ai_tasks: list.join(',') || 'none' });
+
+  const toggle = ({ id, needs }, on) => {
+    if (on) {
+      setTasks([...new Set([...tasks, id, ...(needs ? [needs] : [])])]);
+    } else {
+      const dependents = TASKS.filter((t) => t.needs === id).map((t) => t.id);
+      setTasks(tasks.filter((t) => t !== id && !dependents.includes(t)));
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2 vms-region-section">
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm"
+        onClick={() => onChange({ ai_tasks: 'motion', motion_sensitivity: 'high' })}
+      >
+        <Activity size={13} /> Cảnh xa / tối: chỉ báo chuyển động
+      </button>
+
+      <TechSwitch
+        checked={isGlobal}
+        onChange={(on) => onChange({ ...value, ai_tasks: on ? '' : 'person,vehicle,animal' })}
+        label="Dùng cài đặt chung"
+        description="Theo Cài đặt → Phát hiện AI. Tắt để chọn riêng cho camera này."
+      />
+
+      {!isGlobal && (
+        <div className="vms-ai-task-grid">
+          {TASKS.map((t) => (
+            <TechCheckbox
+              key={t.id}
+              checked={tasks.includes(t.id)}
+              onChange={(on) => toggle(t, on)}
+              label={t.label}
+            />
+          ))}
+        </div>
+      )}
+      {!isGlobal && tasks.length === 0 && (
+        <p className="text-xs" style={{ color: 'var(--danger)' }}>
+          Chọn ít nhất một mục, hoặc dùng nút Tắt AI của camera.
+        </p>
+      )}
+
+      {(isGlobal || tasks.includes('motion')) && (
+        <>
+          <div className="text-xs font-bold">Độ nhạy chuyển động</div>
+          <TechSelect
+            size="sm"
+            value={value.motion_sensitivity}
+            onChange={(motion_sensitivity) => onChange({ ...value, motion_sensitivity })}
+            options={SENSITIVITY_OPTIONS}
+            style={{ width: '100%' }}
+          />
+        </>
+      )}
+      {tasks.includes('motion') && !hasZones && (
+        <p className="text-xs" style={{ color: 'var(--warning)' }}>
+          Nên vẽ vùng sát khu vực cần theo dõi: vùng càng gọn, vật ở xa càng dễ được phát hiện và ít
+          báo nhầm do cây hoặc ánh sáng.
+        </p>
+      )}
+    </div>
+  );
+}

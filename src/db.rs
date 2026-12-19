@@ -59,7 +59,10 @@ pub struct CameraRow {
     pub notes: String,
     pub detection_zone: String,
     pub tripwire_config: String,
+    /// Comma-separated detection tasks of this camera ('' = follow the global settings)
     pub ai_tasks: String,
+    /// "low" | "medium" | "high"
+    pub motion_sensitivity: String,
     /// "dual" (2 lenses in one frame) | "single"
     pub lens_type: String,
     /// Clockwise rotation (0 | 90 | 180 | 270) applied to the raw stream for display & AI
@@ -166,10 +169,11 @@ impl Database {
               notes TEXT DEFAULT '',
               detection_zone TEXT DEFAULT '',
               tripwire_config TEXT DEFAULT '',
-              ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound',
+              ai_tasks TEXT DEFAULT '',
               lens_type TEXT DEFAULT 'dual',
               rotation INTEGER DEFAULT 0,
               ai_rtsp_url TEXT DEFAULT '',
+              motion_sensitivity TEXT DEFAULT 'medium',
               created_at TEXT DEFAULT (datetime('now')),
               updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -252,14 +256,20 @@ impl Database {
         // Safe column migrations for existing databases
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN detection_zone TEXT DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN tripwire_config TEXT DEFAULT ''", []);
-        let _ = conn.execute(
-            "ALTER TABLE cameras ADD COLUMN ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound'",
-            [],
-        );
+        let _ = conn.execute("ALTER TABLE cameras ADD COLUMN ai_tasks TEXT DEFAULT ''", []);
         // Existing cameras keep the dual-lens behaviour they had before this setting existed
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN lens_type TEXT DEFAULT 'dual'", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN rotation INTEGER DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN ai_rtsp_url TEXT DEFAULT ''", []);
+        let _ = conn.execute(
+            "ALTER TABLE cameras ADD COLUMN motion_sensitivity TEXT DEFAULT 'medium'",
+            [],
+        );
+        // The old column default was never applied; it must not be taken for a user's choice
+        let _ = conn.execute(
+            "UPDATE cameras SET ai_tasks = '' WHERE ai_tasks = ?1",
+            params![crate::ai::tasks::LEGACY_DEFAULT],
+        );
 
         // Seed admin account if users table is empty
         let user_count: i64 = conn
@@ -398,12 +408,12 @@ impl Database {
                 SELECT c.id, c.name, c.stream_id, c.rtsp_url, c.enabled, c.record_enabled,
                        c.detection_enabled, c.record_mode, c.snapshot_url, c.location, c.notes,
                        COALESCE(c.detection_zone, ''), COALESCE(c.tripwire_config, ''),
-                       COALESCE(c.ai_tasks, 'motion,person,face,plate,sound'),
+                       COALESCE(c.ai_tasks, ''),
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
                        COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
-                       COALESCE(c.ai_rtsp_url, '')
+                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium')
                 FROM cameras c
                 ORDER BY c.created_at DESC
             "#;
@@ -431,6 +441,7 @@ impl Database {
                         lens_type: r.get(18)?,
                         rotation: r.get(19)?,
                         ai_rtsp_url: r.get(20)?,
+                        motion_sensitivity: r.get(21)?,
                     })
                 }) {
                     for item in rows.flatten() {
@@ -448,12 +459,12 @@ impl Database {
                 SELECT c.id, c.name, c.stream_id, c.rtsp_url, c.enabled, c.record_enabled,
                        c.detection_enabled, c.record_mode, c.snapshot_url, c.location, c.notes,
                        COALESCE(c.detection_zone, ''), COALESCE(c.tripwire_config, ''),
-                       COALESCE(c.ai_tasks, 'motion,person,face,plate,sound'),
+                       COALESCE(c.ai_tasks, ''),
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
                        COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
-                       COALESCE(c.ai_rtsp_url, '')
+                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium')
                 FROM cameras c
                 WHERE c.id = ?1
             "#;
@@ -480,6 +491,7 @@ impl Database {
                     lens_type: r.get(18)?,
                     rotation: r.get(19)?,
                     ai_rtsp_url: r.get(20)?,
+                    motion_sensitivity: r.get(21)?,
                 })
             })
             .optional()

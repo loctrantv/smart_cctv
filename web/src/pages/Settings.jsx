@@ -14,7 +14,8 @@ import {
   runAiVideoTest,
   getMediaUrl,
 } from '../utils/api';
-import { describeCameraView, remapAiRegions } from '../utils/cameraView';
+import { describeCameraView } from '../utils/cameraView';
+import { remapAiRegions } from '../utils/regions';
 import CameraViewFields from '../components/CameraViewFields';
 import { useApp } from '../App';
 import {
@@ -676,8 +677,8 @@ export default function SettingsPage() {
                       'detection.motion_enabled': on ? '1' : '0',
                     })
                   }
-                  label="Bật phát hiện Chuyển động Pixel dự phòng (Motion Detection)"
-                  description="Mặc định: TẮT (Khuyến nghị khi đã bật AI YOLOv8n để tránh báo động giả do cây rung/ánh sáng). Khi bật: Báo thêm chuyển động cụm hẹp nếu không có đối tượng AI."
+                  label="Báo chuyển động trong vùng (không cần nhận ra đối tượng)"
+                  description="Mặc định: TẮT để tránh báo nhầm do cây rung/ánh sáng. Nên chỉ bật riêng cho camera cảnh xa hoặc tối, tại trang xem camera → Vùng & AI."
                 />
 
                 <TechSwitch
