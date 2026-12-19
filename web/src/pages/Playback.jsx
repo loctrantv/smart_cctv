@@ -164,11 +164,9 @@ export default function Playback() {
             : primary.mozCaptureStream();
           secondary.srcObject = captured;
         }
-        if (!primary.paused && secondary.paused) {
-          secondary.play().catch(() => {});
-        } else if (primary.paused && !secondary.paused) {
-          secondary.pause();
-        }
+        // Keep the clone playing even when the primary is paused: it just holds the current frame,
+        // whereas a paused clone stays black until its first play() and ignores seeks
+        if (secondary.paused) secondary.play().catch(() => {});
         return;
       } catch {
         // Fallback to URL sync below if captureStream fails
