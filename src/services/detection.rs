@@ -1361,9 +1361,12 @@ impl DetectionEngine {
             || triggered_events
                 .iter()
                 .any(|e| e.0 != "vehicle" && e.0 != "plate");
-        let rec_duration = if worth_recording
-            && self.db.get_setting("recording.on_motion_enabled", "0") == "1"
-        {
+        let recording_enabled = match camera.event_recording.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => self.db.get_setting("recording.on_motion_enabled", "0") == "1",
+        };
+        let rec_duration = if worth_recording && recording_enabled {
             Some(
                 self.db
                     .get_setting("recording.on_motion_duration", "30")

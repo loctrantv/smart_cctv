@@ -26,6 +26,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Play,
+  PlayCircle,
   Pause,
   Bell,
   Volume2,
@@ -168,6 +169,12 @@ export default function Dashboard() {
     const start = page * currentLayout.capacity;
     return cameras.slice(start, start + currentLayout.capacity);
   }, [cameras, page, currentLayout]);
+
+  // With a single camera on screen, playback opened from the menu starts with that camera
+  const onlyCameraId = currentLayout.capacity === 1 ? visibleCameras[0]?.id : undefined;
+  useEffect(() => {
+    if (onlyCameraId) localStorage.setItem('smart_cctv_last_camera_id', String(onlyCameraId));
+  }, [onlyCameraId]);
 
   const getEffectiveLensMode = (cameraId) => {
     if (cellLensModes[cameraId]) return cellLensModes[cameraId];
@@ -442,6 +449,17 @@ export default function Dashboard() {
                         disabled={actionLoading[camera.id]}
                       >
                         {camera.detection_enabled ? <Eye size={13} /> : <EyeOff size={13} />}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="vms-cell-action-btn"
+                        onClick={() =>
+                          navigate(`/playback?camera_id=${encodeURIComponent(camera.id)}`)
+                        }
+                        title="Xem lại video đã ghi của camera này"
+                      >
+                        <PlayCircle size={13} />
                       </button>
 
                       <button

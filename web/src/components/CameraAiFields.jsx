@@ -17,6 +17,12 @@ const SENSITIVITY_OPTIONS = [
   { value: 'high', label: 'Cao (cảnh xa, tối)' },
 ];
 
+const RECORDING_OPTIONS = [
+  { value: '', label: 'Theo cài đặt chung' },
+  { value: 'on', label: 'Có, lưu video' },
+  { value: 'off', label: 'Không, chỉ chụp ảnh' },
+];
+
 /**
  * What the AI looks for on one camera. `value.ai_tasks` is a comma-separated list,
  * '' = follow the global settings.
@@ -40,7 +46,7 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
       <button
         type="button"
         className="btn btn-secondary btn-sm"
-        onClick={() => onChange({ ai_tasks: 'motion', motion_sensitivity: 'high' })}
+        onClick={() => onChange({ ...value, ai_tasks: 'motion', motion_sensitivity: 'high' })}
       >
         <Activity size={13} /> Cảnh xa / tối: chỉ báo chuyển động
       </button>
@@ -88,6 +94,19 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
           báo nhầm do cây hoặc ánh sáng.
         </p>
       )}
+
+      <div className="text-xs font-bold">Lưu video khi phát hiện (kể cả chuyển động)</div>
+      <TechSelect
+        size="sm"
+        value={value.event_recording}
+        onChange={(event_recording) => onChange({ ...value, event_recording })}
+        options={RECORDING_OPTIONS}
+        style={{ width: '100%' }}
+      />
+      <p className="text-xs text-muted">
+        Video kéo dài đến khi hết phát hiện. Xem tại Xem lại NVR; thời gian ghi thêm chỉnh ở Cài đặt →
+        Phát hiện AI.
+      </p>
     </div>
   );
 }

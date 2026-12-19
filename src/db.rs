@@ -63,6 +63,8 @@ pub struct CameraRow {
     pub ai_tasks: String,
     /// "low" | "medium" | "high"
     pub motion_sensitivity: String,
+    /// Record a clip on detections: "on" | "off" | '' = follow `recording.on_motion_enabled`
+    pub event_recording: String,
     /// "dual" (2 lenses in one frame) | "single"
     pub lens_type: String,
     /// Clockwise rotation (0 | 90 | 180 | 270) applied to the raw stream for display & AI
@@ -174,6 +176,7 @@ impl Database {
               rotation INTEGER DEFAULT 0,
               ai_rtsp_url TEXT DEFAULT '',
               motion_sensitivity TEXT DEFAULT 'medium',
+              event_recording TEXT DEFAULT '',
               created_at TEXT DEFAULT (datetime('now')),
               updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -263,6 +266,10 @@ impl Database {
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN ai_rtsp_url TEXT DEFAULT ''", []);
         let _ = conn.execute(
             "ALTER TABLE cameras ADD COLUMN motion_sensitivity TEXT DEFAULT 'medium'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cameras ADD COLUMN event_recording TEXT DEFAULT ''",
             [],
         );
         // The old column default was never applied; it must not be taken for a user's choice
@@ -413,7 +420,8 @@ impl Database {
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
                        COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
-                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium')
+                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium'),
+                       COALESCE(c.event_recording, '')
                 FROM cameras c
                 ORDER BY c.created_at DESC
             "#;
@@ -442,6 +450,7 @@ impl Database {
                         rotation: r.get(19)?,
                         ai_rtsp_url: r.get(20)?,
                         motion_sensitivity: r.get(21)?,
+                        event_recording: r.get(22)?,
                     })
                 }) {
                     for item in rows.flatten() {
@@ -464,7 +473,8 @@ impl Database {
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
                        COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
-                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium')
+                       COALESCE(c.ai_rtsp_url, ''), COALESCE(c.motion_sensitivity, 'medium'),
+                       COALESCE(c.event_recording, '')
                 FROM cameras c
                 WHERE c.id = ?1
             "#;
@@ -492,6 +502,7 @@ impl Database {
                     rotation: r.get(19)?,
                     ai_rtsp_url: r.get(20)?,
                     motion_sensitivity: r.get(21)?,
+                    event_recording: r.get(22)?,
                 })
             })
             .optional()

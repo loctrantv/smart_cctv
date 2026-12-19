@@ -689,14 +689,14 @@ export default function SettingsPage() {
                       'recording.on_motion_enabled': on ? '1' : '0',
                     })
                   }
-                  label="Tự động ghi hình Video MP4 khi phát hiện sự kiện AI"
-                  description="Khi tắt: Hệ thống chỉ chụp ảnh Snapshot có vẽ khung Bounding Box. Khi bật: Quay thêm đoạn video MP4."
+                  label="Lưu video khi phát hiện đối tượng hoặc chuyển động"
+                  description="Khi tắt: chỉ chụp ảnh sự kiện. Khi bật: lưu thêm video MP4. Có thể chọn riêng cho từng camera tại trang xem camera → Vùng & AI."
                 />
               </div>
 
               <TechNumberInput
-                label="Ghi thêm sau lần cuối thấy đối tượng"
-                hint="Video tự kéo dài khi đối tượng còn trong khung hình, rồi ghi thêm khoảng thời gian này. Xe đỗ yên không kéo dài video"
+                label="Ghi thêm sau lần phát hiện cuối"
+                hint="Video tự kéo dài khi còn đối tượng hoặc chuyển động, rồi ghi thêm khoảng thời gian này. Xe đỗ yên không kéo dài video"
                 value={settings['recording.on_motion_duration'] || '30'}
                 min={10}
                 max={300}

@@ -35,6 +35,7 @@ import {
 const aiConfigOf = (camera) => ({
   ai_tasks: camera?.ai_tasks || '',
   motion_sensitivity: camera?.motion_sensitivity || 'medium',
+  event_recording: camera?.event_recording || '',
 });
 
 export default function CameraView() {
@@ -60,6 +61,8 @@ export default function CameraView() {
         getEvents({ camera_id: id, limit: 12 }),
       ]);
       setCamera(data);
+      // Playback opened from the menu starts with the camera viewed last
+      localStorage.setItem('smart_cctv_last_camera_id', String(data.id));
       setAllCameras(list || []);
       setCameraEvents(evts?.events || []);
       setShowZoneConfig(false);
@@ -87,6 +90,7 @@ export default function CameraView() {
     camera?.tripwire_config,
     camera?.ai_tasks,
     camera?.motion_sensitivity,
+    camera?.event_recording,
   ]);
 
   const currentAiPayload = { ...serializeRegions(regionEditor.doc), ...aiConfig };
@@ -281,10 +285,7 @@ export default function CameraView() {
           <button
             type="button"
             className="btn btn-sm btn-secondary"
-            onClick={() => {
-              localStorage.setItem('smart_cctv_last_camera_id', String(camera.id));
-              navigate(`/playback?camera_id=${encodeURIComponent(camera.id)}`);
-            }}
+            onClick={() => navigate(`/playback?camera_id=${encodeURIComponent(camera.id)}`)}
           >
             <PlayCircle size={14} /> Xem lại
           </button>

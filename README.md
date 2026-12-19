@@ -123,6 +123,7 @@ Truy cập hệ thống tại: **`http://<server-ip>:3001`** (hoặc cấu hình
 Mở camera → **Vùng & AI**:
 
 - **Cần phát hiện gì**: dùng cài đặt chung, hoặc chọn riêng Người / Khuôn mặt / Phương tiện / Biển số / Động vật / Chuyển động cho camera đó.
+- **Lưu video khi phát hiện**: áp dụng cho cả đối tượng AI lẫn chuyển động; chọn riêng cho từng camera hoặc theo công tắc chung trong **Cài đặt → Phát hiện AI**.
 - **Vùng giám sát**: vẽ chữ nhật hoặc đa giác (tối đa 24 góc), sau đó kéo để dời, chỉnh, thêm hoặc xóa góc. `Ctrl+Z` hoàn tác, `Delete` xóa, `Esc` hủy.
 - **Camera nhìn đường xa hoặc tối**: bấm **Cảnh xa / tối: chỉ báo chuyển động** rồi vẽ vùng sát mặt đường. Chế độ này không chạy YOLO nên rất nhẹ. Vật ở xa cần nhiều điểm ảnh, vì vậy nên dùng luồng chính hoặc luồng phụ độ phân giải cao. Dải 5–6% sát mép trên/dưới (nơi camera in đồng hồ) luôn được bỏ qua.
 

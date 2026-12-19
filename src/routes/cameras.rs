@@ -41,6 +41,7 @@ fn format_camera_for_client(cam: &CameraRow, go2rtc: &Go2RtcClient) -> Value {
         "tripwire_config": cam.tripwire_config,
         "ai_tasks": cam.ai_tasks,
         "motion_sensitivity": cam.motion_sensitivity,
+        "event_recording": cam.event_recording,
         "lens_type": cam.lens_type,
         "rotation": cam.rotation,
         "ai_rtsp_url": mask_rtsp_url(&cam.ai_rtsp_url),
@@ -282,6 +283,14 @@ pub async fn update_camera_handler(
             }
         },
     };
+    let next_event_recording = body.get("event_recording").and_then(|v| v.as_str());
+    if next_event_recording.is_some_and(|s| !matches!(s, "" | "on" | "off")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Lưu video khi phát hiện phải là on, off hoặc để trống" })),
+        )
+            .into_response();
+    }
     let next_sensitivity = body.get("motion_sensitivity").and_then(|v| v.as_str());
     if next_sensitivity.is_some_and(|s| !matches!(s, "low" | "medium" | "high")) {
         return (
@@ -321,8 +330,9 @@ pub async fn update_camera_handler(
               rotation = ?12,
               ai_rtsp_url = ?13,
               motion_sensitivity = COALESCE(?14, motion_sensitivity),
+              event_recording = COALESCE(?15, event_recording),
               updated_at = datetime('now')
-            WHERE id = ?15
+            WHERE id = ?16
             "#,
             params![
                 next_name,
@@ -339,6 +349,7 @@ pub async fn update_camera_handler(
                 next_rotation,
                 next_ai_rtsp,
                 next_sensitivity,
+                next_event_recording,
                 id
             ],
         );
