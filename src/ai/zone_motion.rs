@@ -22,6 +22,10 @@ const LIGHTING_SHARE: f32 = 0.4;
 /// Pixels this close belong to the same moving object
 const JOIN_RADIUS: i32 = 2;
 const MAX_BOXES: usize = 5;
+/// Furthest an object moves between two frames, as a share of the analysed picture
+const MAX_STEP: f32 = 0.25;
+/// Share of the frames an object has to be seen in for its movement to be continuous
+const MIN_PRESENCE: f32 = 0.7;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sensitivity {
@@ -31,10 +35,12 @@ pub struct Sensitivity {
     noise_factor: f32,
     /// Minimum changed pixels of one object
     min_area: usize,
+    /// How long the same object has to keep moving before it is reported
+    min_duration: Duration,
 }
 
 impl Sensitivity {
-    pub fn parse(level: &str) -> Self {
+    pub fn parse(level: &str, min_seconds: f32) -> Self {
         let (min_diff, noise_factor, min_area) = match level {
             "low" => (22.0, 4.5, 40),
             "high" => (8.0, 3.2, 6),
@@ -44,6 +50,7 @@ impl Sensitivity {
             min_diff,
             noise_factor,
             min_area,
+            min_duration: Duration::from_secs_f32(min_seconds),
         }
     }
 }
@@ -62,6 +69,16 @@ pub struct MotionBox {
 /// Bounding box in analysed pixels: x1, y1, x2, y2 (inclusive) and the changed pixels inside
 type Blob = (usize, usize, usize, usize, usize);
 
+/// An object followed from frame to frame
+struct Track {
+    center: (f32, f32),
+    since: Instant,
+    seen_at: Instant,
+    /// Frame number at `since`, and in how many frames it was seen from then on
+    first_frame: u64,
+    frames: u64,
+}
+
 /// Finds moving objects inside the zones of a camera without recognising them, so it also works
 /// where YOLO does not: objects that are only a few pixels large, or dark, noisy pictures.
 #[derive(Default)]
@@ -77,7 +94,8 @@ pub struct ZoneMotion {
     coarse_background: Vec<f32>,
     updated_at: Option<Instant>,
     warm_until: Option<Instant>,
-    last_hit: Option<Instant>,
+    tracks: Vec<Track>,
+    frame: u64,
 }
 
 impl ZoneMotion {
@@ -175,7 +193,7 @@ impl ZoneMotion {
         self.noise = vec![2.0; fine.len()];
         self.coarse_background = coarse.iter().map(|&v| v as f32).collect();
         self.warm_until = Some(now + WARMUP);
-        self.last_hit = None;
+        self.tracks.clear();
     }
 
     fn update_luma(
@@ -235,21 +253,58 @@ impl ZoneMotion {
         }
 
         let objects = find_objects(&mut foreground, self.size, sensitivity.min_area);
-        if objects.is_empty() {
-            return objects;
-        }
-        // A single frame may be a glitch or an insect: wait for a second one, unless frames are
-        // so rare that the object would be gone by then
-        let confirmed = gap > Duration::from_secs(1)
-            || self
-                .last_hit
-                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2));
-        self.last_hit = Some(now);
-        if confirmed {
-            objects
-        } else {
-            Vec::new()
-        }
+        self.keep_lasting(objects, sensitivity.min_duration, gap, now)
+    }
+
+    /// Follows the objects and returns those that have been moving for long enough. Noise, insects
+    /// and flashes do not stay near the same place for several frames.
+    fn keep_lasting(
+        &mut self,
+        mut objects: Vec<Blob>,
+        min_duration: Duration,
+        gap: Duration,
+        now: Instant,
+    ) -> Vec<Blob> {
+        self.frame += 1;
+        let patience = Duration::from_millis(1500).max(gap * 2);
+        self.tracks
+            .retain(|t| now.duration_since(t.seen_at) <= patience);
+        let mut previous = std::mem::take(&mut self.tracks);
+        let reach = self.size.0.max(self.size.1) as f32 * MAX_STEP;
+
+        objects.retain(|&(x1, y1, x2, y2, _)| {
+            let center = ((x1 + x2) as f32 / 2.0, (y1 + y2) as f32 / 2.0);
+            let distance = |t: &Track| (t.center.0 - center.0).hypot(t.center.1 - center.1);
+            let nearest = (0..previous.len())
+                .min_by(|&a, &b| distance(&previous[a]).total_cmp(&distance(&previous[b])))
+                .filter(|&i| distance(&previous[i]) <= reach.max((x2 - x1).max(y2 - y1) as f32));
+            let mut track = Track {
+                center,
+                since: now,
+                seen_at: now,
+                first_frame: self.frame,
+                frames: 1,
+            };
+            if let Some(old) = nearest.map(|i| previous.swap_remove(i)) {
+                let elapsed = self.frame - old.first_frame + 1;
+                // Flickering starts over, so it neither counts itself nor delays a real object
+                if (old.frames + 1) as f32 >= elapsed as f32 * MIN_PRESENCE {
+                    track.since = old.since;
+                    track.first_frame = old.first_frame;
+                    track.frames = old.frames + 1;
+                }
+            }
+            // Even without a minimum duration one frame is not enough, unless frames are so rare
+            // that the object would be gone by the next one
+            let enough_frames =
+                track.frames >= 2 || (min_duration.is_zero() && gap > Duration::from_secs(1));
+            let lasting = enough_frames && now.duration_since(track.since) >= min_duration;
+            self.tracks.push(track);
+            lasting
+        });
+        // Objects not seen in this frame may come back within `patience`
+        self.tracks.append(&mut previous);
+        objects
     }
 }
 
@@ -358,7 +413,7 @@ mod tests {
                     "z",
                     LensLayout::Single,
                     false,
-                    Sensitivity::parse("high"),
+                    Sensitivity::parse("high", 1.0),
                     self.t0 + Duration::from_millis(500) * self.frame,
                 ));
             }
@@ -390,10 +445,16 @@ mod tests {
         assert!(scene.is_quiet(20, 20, |_| None));
 
         let hits = scene.play(4, 20, |i| Some((680 + i * 40, 200)));
-        assert!(hits[0].is_empty(), "one frame is not enough");
-        let last = hits[3].first().expect("motion in the zone");
+        assert!(hits[0].is_empty() && hits[1].is_empty(), "under 1s");
+        let last = hits[2].first().expect("motion in the zone");
         assert!((last.y - 200.0 / 720.0).abs() < 0.03, "{:?}", last);
 
+        scene.play(20, 20, |_| None);
+        let spots = [(660, 100), (900, 100), (660, 400), (900, 100), (660, 100)];
+        assert!(
+            scene.is_quiet(5, 20, |i| Some(spots[i as usize])),
+            "flashes at changing places"
+        );
         scene.play(20, 20, |_| None);
         assert!(scene.is_quiet(10, 120, |_| None), "lights switched on");
     }

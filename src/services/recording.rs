@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::db::{CameraRow, Database};
 use crate::security::resolve_safe_path;
+use crate::services::pre_buffer::{PreBuffer, Preroll};
 use crate::ws::WsHub;
 
 /// When a recording ends; `None` = continuous, until stopped
@@ -30,6 +31,12 @@ struct ActiveRecSession {
     until: watch::Sender<RecordUntil>,
 }
 
+/// A running pre-record buffer and the (RTSP URL, seconds) it was started for
+struct CameraBuffer {
+    source: (String, u64),
+    buffer: Arc<PreBuffer>,
+}
+
 #[derive(Clone)]
 pub struct RecordingManager {
     db: Database,
@@ -37,6 +44,9 @@ pub struct RecordingManager {
     go2rtc_rtsp_url: String,
     ws_hub: WsHub,
     sessions: Arc<Mutex<HashMap<String, ActiveRecSession>>>,
+    buffers: Arc<Mutex<HashMap<String, CameraBuffer>>>,
+    /// When the latest file of each camera ended
+    last_ends: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl RecordingManager {
@@ -52,6 +62,8 @@ impl RecordingManager {
             go2rtc_rtsp_url: go2rtc_rtsp_url.trim_end_matches('/').to_string(),
             ws_hub,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            buffers: Arc::new(Mutex::new(HashMap::new())),
+            last_ends: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -108,6 +120,56 @@ impl RecordingManager {
 
     pub fn is_recording(&self, camera_id: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(camera_id)
+    }
+
+    /// Whether detections on this camera are recorded as video
+    pub fn records_events(&self, camera: &CameraRow) -> bool {
+        match camera.event_recording.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => self.db.get_setting("recording.on_motion_enabled", "0") == "1",
+        }
+    }
+
+    /// Starts, restarts or stops the pre-record buffer of a camera according to its settings.
+    /// Cheap when nothing changed; called regularly by the detection worker.
+    pub fn sync_buffer(&self, camera: &CameraRow) {
+        let is_on = |key: &str, default: &str| self.db.get_setting(key, default) == "1";
+        let seconds = self
+            .db
+            .get_setting("recording.pre_seconds", "10")
+            .parse::<u64>()
+            .unwrap_or(10)
+            .min(15);
+        let records_sound =
+            is_on("sound.detection_enabled", "0") && is_on("sound.recording_enabled", "1");
+        // A continuous recording already contains the time before the event
+        let wanted = seconds > 0
+            && camera.record_enabled == 0
+            && (records_sound || self.records_events(camera));
+        if !wanted {
+            self.drop_buffer(&camera.id);
+            return;
+        }
+
+        let source = (camera.rtsp_url.clone(), seconds);
+        let mut buffers = self.buffers.lock().unwrap();
+        if buffers.get(&camera.id).map(|b| &b.source) != Some(&source) {
+            let url = format!("{}/{}", self.go2rtc_rtsp_url, camera.stream_id);
+            let buffer = Arc::new(PreBuffer::spawn(camera.name.clone(), url, seconds));
+            buffers.insert(camera.id.clone(), CameraBuffer { source, buffer });
+        }
+    }
+
+    /// A clip that is being recorded from the buffer keeps it alive until the file is finished
+    pub fn drop_buffer(&self, camera_id: &str) {
+        self.buffers.lock().unwrap().remove(camera_id);
+    }
+
+    fn open_preroll(&self, camera_id: &str) -> Option<Preroll> {
+        let buffer = self.buffers.lock().unwrap().get(camera_id)?.buffer.clone();
+        let last_end = self.last_ends.lock().unwrap().get(camera_id).copied();
+        buffer.open(last_end)
     }
 
     /// Records until stopped. A running event clip carries on as a continuous recording.
@@ -174,6 +236,8 @@ impl RecordingManager {
         let mgr = self.clone();
 
         tokio::spawn(async move {
+            // Only the first file reaches back in time, later ones follow on from it
+            let mut preroll = mgr.open_preroll(&camera.id);
             loop {
                 if mgr.end_if_expired(&camera.id, session_id) {
                     break;
@@ -191,16 +255,25 @@ impl RecordingManager {
                 let cam_dir = mgr.recordings_path.join(&camera.id);
                 let _ = fs::create_dir_all(&cam_dir);
 
-                let now = Local::now();
-                let file_name = format!("{}.mp4", now.format("%Y-%m-%d_%H-%M-%S"));
+                let preroll = preroll.take();
+                let from_buffer = preroll.is_some();
+                let preroll_secs = preroll.as_ref().map_or(0, |p| p.length.as_secs() as i64);
+                let start = Local::now() - chrono::Duration::seconds(preroll_secs);
+                let file_name = format!("{}.mp4", start.format("%Y-%m-%d_%H-%M-%S"));
                 let rel_path = format!("{}/{}", camera.id, file_name);
                 let full_path = cam_dir.join(&file_name);
 
                 let segment_rec_id = Uuid::new_v4().to_string();
                 mgr.db.with_conn(|conn| {
                     let _ = conn.execute(
-                        "INSERT INTO recordings (id, camera_id, file_path, file_name, start_time, status) VALUES (?1, ?2, ?3, ?4, datetime('now'), 'recording')",
-                        params![segment_rec_id, camera.id, rel_path, file_name],
+                        "INSERT INTO recordings (id, camera_id, file_path, file_name, start_time, status) VALUES (?1, ?2, ?3, ?4, datetime('now', ?5), 'recording')",
+                        params![
+                            segment_rec_id,
+                            camera.id,
+                            rel_path,
+                            file_name,
+                            format!("-{} seconds", preroll_secs)
+                        ],
                     );
                 });
 
@@ -222,33 +295,24 @@ impl RecordingManager {
                 // Use Fragmented MP4 (`+frag_keyframe+empty_moov+default_base_moof`) so the `moov`
                 // atom is written at the start and every keyframe commits a self-contained playable
                 // fragment — preventing unplayable MP4 files when stopping mid-recording or on SIGKILL!
-                let mut child_res = Command::new("ffmpeg")
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-y",
-                        "-fflags",
-                        "+genpts+discardcorrupt",
-                        "-rtsp_transport",
-                        "tcp",
-                        "-i",
-                        &rtsp_input,
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "0:a:0?",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-ar",
-                        "16000",
-                        "-movflags",
-                        "+frag_keyframe+empty_moov+default_base_moof",
-                        "-t",
-                        &seg_duration.to_string(),
-                    ])
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+                if from_buffer {
+                    // Already remuxed & with AAC audio. The header has to wait for the first
+                    // packets (`delay_moov`), which carry the audio configuration.
+                    cmd.args(["-f", "mpegts", "-i", "pipe:0"])
+                        .args(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"])
+                        .args(["-bsf:a", "aac_adtstoasc"])
+                        .args(["-movflags", "+frag_keyframe+delay_moov+default_base_moof"]);
+                } else {
+                    cmd.args(["-fflags", "+genpts+discardcorrupt"])
+                        .args(["-rtsp_transport", "tcp", "-i", &rtsp_input])
+                        .args(["-map", "0:v:0", "-map", "0:a:0?"])
+                        .args(["-c:v", "copy", "-c:a", "aac", "-ar", "16000"])
+                        .args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]);
+                }
+                let mut child_res = cmd
+                    .args(["-t", &seg_duration.to_string()])
                     .arg(&full_path)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -259,14 +323,22 @@ impl RecordingManager {
                 let mut finished = false;
 
                 if let Ok(ref mut child) = child_res {
+                    // Taken out of `child`, because `wait()` closes the stdin it finds there
+                    let mut stdin = child.stdin.take();
+                    let feeder = preroll
+                        .zip(stdin.take_if(|_| from_buffer))
+                        .map(|(preroll, stdin)| tokio::spawn(preroll.feed(stdin)));
                     tokio::select! {
                         _ = child.wait() => {},
                         _ = mgr.wait_for_end(&camera.id, session_id, &mut until_rx) => {
                             finished = true;
                         }
                     }
+                    if let Some(feeder) = feeder {
+                        feeder.abort(); // closes stdin, on which FFmpeg completes the file
+                    }
                     if finished {
-                        if let Some(mut stdin) = child.stdin.take() {
+                        if let Some(mut stdin) = stdin {
                             let _ = stdin.write_all(b"q\n").await;
                             let _ = stdin.flush().await;
                             drop(stdin);
@@ -289,7 +361,11 @@ impl RecordingManager {
                 }
 
                 // Finalize segment metadata in SQLite
-                let elapsed_secs = start_instant.elapsed().as_secs() as i64;
+                let elapsed_secs = start_instant.elapsed().as_secs() as i64 + preroll_secs;
+                mgr.last_ends
+                    .lock()
+                    .unwrap()
+                    .insert(camera.id.clone(), std::time::Instant::now());
                 let size_bytes = fs::metadata(&full_path)
                     .map(|m| m.len() as i64)
                     .unwrap_or(0);
@@ -321,7 +397,7 @@ impl RecordingManager {
                     break;
                 }
 
-                if start_instant.elapsed() < Duration::from_secs(8) {
+                if !from_buffer && start_instant.elapsed() < Duration::from_secs(8) {
                     tracing::warn!(
                         "[REC] FFmpeg for {} exited quickly. Retrying in 10s...",
                         camera.name

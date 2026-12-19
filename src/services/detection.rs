@@ -755,6 +755,7 @@ impl DetectionEngine {
                 if cam.enabled == 0 || cam.detection_enabled == 0 {
                     break;
                 }
+                engine.recording_mgr.sync_buffer(&cam);
                 if view != (cam.rotation, cam.lens_type.clone()) {
                     // The learnt background & boxes belong to another orientation
                     view = (cam.rotation, cam.lens_type.clone());
@@ -810,6 +811,7 @@ impl DetectionEngine {
                 }
             }
 
+            engine.recording_mgr.drop_buffer(&cam_id);
             // When stopped from outside, the entry is already gone or belongs to a newer worker
             if !stopped {
                 engine
@@ -1027,13 +1029,19 @@ impl DetectionEngine {
         if tasks.motion {
             let zones: Vec<DetectionZone> =
                 serde_json::from_str(&camera.detection_zone).unwrap_or_default();
+            let min_seconds = self
+                .db
+                .get_setting("detection.motion_min_seconds", "1")
+                .parse::<f32>()
+                .unwrap_or(1.0)
+                .clamp(0.0, 10.0);
             motion = state.zone_motion.update(
                 &img,
                 &zones,
                 &camera.detection_zone,
                 layout,
                 osd_on_sides,
-                Sensitivity::parse(&camera.motion_sensitivity),
+                Sensitivity::parse(&camera.motion_sensitivity, min_seconds),
                 now,
             );
         }
@@ -1361,12 +1369,7 @@ impl DetectionEngine {
             || triggered_events
                 .iter()
                 .any(|e| e.0 != "vehicle" && e.0 != "plate");
-        let recording_enabled = match camera.event_recording.as_str() {
-            "on" => true,
-            "off" => false,
-            _ => self.db.get_setting("recording.on_motion_enabled", "0") == "1",
-        };
-        let rec_duration = if worth_recording && recording_enabled {
+        let rec_duration = if worth_recording && self.recording_mgr.records_events(camera) {
             Some(
                 self.db
                     .get_setting("recording.on_motion_duration", "30")

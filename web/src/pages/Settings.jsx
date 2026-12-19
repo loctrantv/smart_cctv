@@ -695,6 +695,30 @@ export default function SettingsPage() {
               </div>
 
               <TechNumberInput
+                label="Chuyển động liên tục tối thiểu"
+                hint="Cùng một vật phải di chuyển liên tục đủ lâu mới báo và quay video, giúp giảm báo nhầm (0 = báo ngay). Cần chu kỳ quét 500 ms trở xuống để phản hồi nhanh"
+                value={settings['detection.motion_min_seconds'] || '1'}
+                min={0}
+                max={10}
+                step={0.5}
+                unit="GIÂY"
+                onChange={(val) =>
+                  setSettings({ ...settings, 'detection.motion_min_seconds': val })
+                }
+              />
+
+              <TechNumberInput
+                label="Ghi trước khi phát hiện"
+                hint="Video có thêm đoạn trước lúc phát hiện, giữ sẵn trong RAM (khoảng 5 MB mỗi camera với luồng 4 Mbps và 10 giây). 0 = tắt"
+                value={settings['recording.pre_seconds'] || '10'}
+                min={0}
+                max={15}
+                step={1}
+                unit="GIÂY"
+                onChange={(val) => setSettings({ ...settings, 'recording.pre_seconds': val })}
+              />
+
+              <TechNumberInput
                 label="Ghi thêm sau lần phát hiện cuối"
                 hint="Video tự kéo dài khi còn đối tượng hoặc chuyển động, rồi ghi thêm khoảng thời gian này. Xe đỗ yên không kéo dài video"
                 value={settings['recording.on_motion_duration'] || '30'}
