@@ -1,11 +1,13 @@
 use std::time::Duration;
 use serde_json::{json, Value};
 
+/// Appended to a camera's stream id to name the optional low-resolution stream used by AI
+pub const AI_STREAM_SUFFIX: &str = "_ai";
+
 #[derive(Clone)]
 pub struct Go2RtcClient {
     base_url: String,
     http: reqwest::Client,
-    frame_http: reqwest::Client,
 }
 
 impl Go2RtcClient {
@@ -16,18 +18,9 @@ impl Go2RtcClient {
             .build()
             .unwrap_or_default();
 
-        // Dedicated short-timeout client for AI JPEG frame grabs so slow `/api/frame.jpeg`
-        // transcodes never saturate the live WebRTC/HLS HTTP connection pool.
-        let frame_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .pool_max_idle_per_host(4)
-            .build()
-            .unwrap_or_default();
-
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
-            frame_http,
         }
     }
 
@@ -65,8 +58,19 @@ impl Go2RtcClient {
         }
     }
 
+    /// Register (or, when `ai_rtsp_url` is empty, remove) the AI sub-stream of a camera
+    pub async fn sync_ai_stream(&self, stream_id: &str, ai_rtsp_url: &str) {
+        let name = format!("{}{}", stream_id, AI_STREAM_SUFFIX);
+        if ai_rtsp_url.is_empty() {
+            self.remove_stream(&name).await;
+        } else {
+            self.add_stream(&name, ai_rtsp_url).await;
+        }
+    }
+
     pub async fn remove_stream(&self, stream_id: &str) -> bool {
-        let path = format!("/api/streams?name={}", urlencoding::encode(stream_id));
+        // go2rtc deletes by `src`; with `name` it answers 200 without removing anything
+        let path = format!("/api/streams?src={}", urlencoding::encode(stream_id));
         match self.http.delete(self.url(&path)).send().await {
             Ok(resp) if resp.status().is_success() => {
                 tracing::info!("[go2rtc] Removed stream: {}", stream_id);
@@ -123,21 +127,6 @@ impl Go2RtcClient {
             .to_vec();
 
         Ok((status, content_type, bytes))
-    }
-
-    /// Fetch a JPEG snapshot directly into RAM (Zero disk I/O!) with short isolated timeout
-    pub async fn fetch_jpeg_frame(&self, stream_id: &str) -> Option<Vec<u8>> {
-        let path = format!("/api/frame.jpeg?src={}", urlencoding::encode(stream_id));
-        let resp = self.frame_http.get(self.url(&path)).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?.to_vec();
-        if bytes.len() > 1000 {
-            Some(bytes)
-        } else {
-            None
-        }
     }
 
     pub fn client_stream_urls(&self, camera_id: &str) -> Value {

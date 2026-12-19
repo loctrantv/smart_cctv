@@ -145,7 +145,6 @@ async fn main() {
         db.clone(),
         config.snapshots_path.clone(),
         config.models_path.clone(),
-        go2rtc.clone(),
         ws_hub.clone(),
         config.go2rtc_rtsp_url.clone(),
         recording_mgr.clone(),
@@ -305,6 +304,12 @@ async fn main() {
                     .go2rtc
                     .add_stream(&cam.stream_id, &cam.rtsp_url)
                     .await;
+                if !cam.ai_rtsp_url.is_empty() {
+                    boot_state
+                        .go2rtc
+                        .sync_ai_stream(&cam.stream_id, &cam.ai_rtsp_url)
+                        .await;
+                }
                 if cam.record_enabled == 1 {
                     boot_state.recording_mgr.start_recording(cam.clone());
                 }

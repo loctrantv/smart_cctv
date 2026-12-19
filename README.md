@@ -109,6 +109,15 @@ Truy cập hệ thống tại: **`http://<server-ip>:3001`** (hoặc cấu hình
 > [!IMPORTANT]
 > Sau khi đăng nhập lần đầu, hãy vào mục **Cài đặt → Bảo mật** trên giao diện Web để đổi mật khẩu quản trị. Mật khẩu sẽ được băm an toàn bằng thuật toán `scrypt` trong cơ sở dữ liệu SQLite.
 
+### 5. Giảm tải CPU cho nhận diện AI (backend Rust)
+
+- **Luồng phụ cho AI**: trong form thêm/sửa camera, nhập **RTSP luồng phụ** (sub-stream độ phân giải thấp của camera, nên cùng góc nhìn và tỷ lệ với luồng chính). AI đọc luồng phụ, còn xem trực tiếp và ghi hình vẫn dùng luồng chính. Nếu luồng phụ lỗi, AI tự chuyển sang luồng chính.
+- **Chu kỳ quét**: chỉnh tại **Cài đặt → Phát hiện AI**, khuyến nghị `500` ms. Từ `2000` ms trở lên, FFmpeg chỉ giải mã keyframe nên nhẹ hơn nhưng phản hồi chậm hơn.
+- YOLO chỉ chạy khi có chuyển động (riêng từng mắt với camera 2 mắt), kèm quét định kỳ 5–10 giây/lần.
+- **Ghi hình theo sự kiện**: video tự kéo dài khi đối tượng còn trong khung hình, rồi ghi thêm khoảng thời gian đã cài. Video dài hơn thời lượng phân đoạn sẽ được tách sang file tiếp theo. Xe đỗ yên không kéo dài video.
+
+> Backend Node.js (`server/`) chưa hỗ trợ các tính năng này; nếu dùng nó, hãy giữ chu kỳ quét khoảng `3000` ms.
+
 ---
 
 ## Phát triển (Development)

@@ -13,6 +13,7 @@ function formatCameraForClient(cam, go2rtcClient) {
   return {
     ...cam,
     rtsp_url: maskRtspUrl(cam.rtsp_url),
+    ai_rtsp_url: maskRtspUrl(cam.ai_rtsp_url), // only used by the Rust server
     enabled: !!cam.enabled,
     record_enabled: !!cam.record_enabled,
     detection_enabled: !!cam.detection_enabled,

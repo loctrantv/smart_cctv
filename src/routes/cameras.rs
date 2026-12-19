@@ -41,12 +41,24 @@ fn format_camera_for_client(cam: &CameraRow, go2rtc: &Go2RtcClient) -> Value {
         "ai_tasks": cam.ai_tasks,
         "lens_type": cam.lens_type,
         "rotation": cam.rotation,
+        "ai_rtsp_url": mask_rtsp_url(&cam.ai_rtsp_url),
         "created_at": cam.created_at,
         "updated_at": cam.updated_at,
         "active_recordings": cam.active_recordings,
         "events_today": cam.events_today,
         "streams": go2rtc.client_stream_urls(&cam.id)
     })
+}
+
+/// The AI sub-stream is optional: an empty value means "analyse the main stream"
+fn validate_ai_rtsp_url(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if raw.contains("******") {
+        return Err("Vui lòng nhập lại đầy đủ RTSP luồng phụ, gồm cả mật khẩu".to_string());
+    }
+    validate_rtsp_url(raw).map_err(|e| format!("Luồng phụ: {}", e))
 }
 
 pub async fn list_cameras_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -80,6 +92,7 @@ pub struct CreateCameraRequest {
     pub notes: Option<String>,
     pub lens_type: Option<String>,
     pub rotation: Option<i64>,
+    pub ai_rtsp_url: Option<String>,
 }
 
 pub async fn create_camera_handler(
@@ -98,6 +111,13 @@ pub async fn create_camera_handler(
     }
 
     let valid_rtsp = match validate_rtsp_url(&raw_rtsp) {
+        Ok(u) => u,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+    };
+
+    let ai_rtsp = match validate_ai_rtsp_url(body.ai_rtsp_url.as_deref().unwrap_or_default()) {
         Ok(u) => u,
         Err(msg) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
@@ -129,8 +149,8 @@ pub async fn create_camera_handler(
 
     let insert_res = state.db.with_conn(|conn| {
         conn.execute(
-            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, clean_name, stream_id, valid_rtsp, location, notes, lens_type, rotation],
+            "INSERT INTO cameras (id, name, stream_id, rtsp_url, location, notes, lens_type, rotation, ai_rtsp_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, clean_name, stream_id, valid_rtsp, location, notes, lens_type, rotation, ai_rtsp],
         )
     });
 
@@ -143,6 +163,9 @@ pub async fn create_camera_handler(
     }
 
     state.go2rtc.add_stream(&stream_id, &valid_rtsp).await;
+    if !ai_rtsp.is_empty() {
+        state.go2rtc.sync_ai_stream(&stream_id, &ai_rtsp).await;
+    }
 
     let Some(cam) = state.db.get_camera(&id) else {
         return (
@@ -185,6 +208,19 @@ pub async fn update_camera_handler(
             }
         }
     }
+
+    // The client echoes the masked URL back when the field is left untouched
+    let next_ai_rtsp = match body.get("ai_rtsp_url").and_then(|v| v.as_str()) {
+        Some(v) if v.trim() != mask_rtsp_url(&camera.ai_rtsp_url) => {
+            match validate_ai_rtsp_url(v) {
+                Ok(u) => u,
+                Err(msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+                }
+            }
+        }
+        _ => camera.ai_rtsp_url.clone(),
+    };
 
     let mut validated_zone: Option<String> = None;
     if let Some(zone_val) = body.get("detection_zone") {
@@ -268,8 +304,9 @@ pub async fn update_camera_handler(
               ai_tasks = COALESCE(?10, ai_tasks),
               lens_type = ?11,
               rotation = ?12,
+              ai_rtsp_url = ?13,
               updated_at = datetime('now')
-            WHERE id = ?13
+            WHERE id = ?14
             "#,
             params![
                 next_name,
@@ -284,6 +321,7 @@ pub async fn update_camera_handler(
                 next_ai_tasks,
                 next_lens_type,
                 next_rotation,
+                next_ai_rtsp,
                 id
             ],
         );
@@ -293,6 +331,13 @@ pub async fn update_camera_handler(
         if new_rtsp != &camera.rtsp_url {
             state.go2rtc.add_stream(&camera.stream_id, new_rtsp).await;
         }
+    }
+
+    if next_ai_rtsp != camera.ai_rtsp_url {
+        state
+            .go2rtc
+            .sync_ai_stream(&camera.stream_id, &next_ai_rtsp)
+            .await;
     }
 
     let Some(updated) = state.db.get_camera(&id) else {
@@ -347,6 +392,9 @@ pub async fn delete_camera_handler(
     state.detection_engine.stop_sound_detection(&id);
 
     state.go2rtc.remove_stream(&camera.stream_id).await;
+    if !camera.ai_rtsp_url.is_empty() {
+        state.go2rtc.sync_ai_stream(&camera.stream_id, "").await;
+    }
     state.db.with_conn(|conn| {
         let _ = conn.execute("DELETE FROM cameras WHERE id = ?1", params![id]);
     });

@@ -14,6 +14,7 @@ pub fn allowed_settings_keys() -> HashSet<&'static str> {
         "storage.retention_days",
         "detection.interval_ms",
         "detection.confidence_threshold",
+        "detection.cooldown_seconds",
         "detection.motion_enabled",
         "detection.person_enabled",
         "detection.face_enabled",
@@ -63,6 +64,8 @@ pub struct CameraRow {
     pub lens_type: String,
     /// Clockwise rotation (0 | 90 | 180 | 270) applied to the raw stream for display & AI
     pub rotation: i64,
+    /// Optional low-resolution RTSP stream analysed by AI instead of `rtsp_url` ('' = none)
+    pub ai_rtsp_url: String,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -166,6 +169,7 @@ impl Database {
               ai_tasks TEXT DEFAULT 'motion,person,face,plate,sound',
               lens_type TEXT DEFAULT 'dual',
               rotation INTEGER DEFAULT 0,
+              ai_rtsp_url TEXT DEFAULT '',
               created_at TEXT DEFAULT (datetime('now')),
               updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -255,6 +259,7 @@ impl Database {
         // Existing cameras keep the dual-lens behaviour they had before this setting existed
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN lens_type TEXT DEFAULT 'dual'", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN rotation INTEGER DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE cameras ADD COLUMN ai_rtsp_url TEXT DEFAULT ''", []);
 
         // Seed admin account if users table is empty
         let user_count: i64 = conn
@@ -287,9 +292,10 @@ impl Database {
             ),
             (
                 "detection.interval_ms",
-                std::env::var("DETECTION_INTERVAL_MS").unwrap_or_else(|_| "2500".to_string()),
+                std::env::var("DETECTION_INTERVAL_MS").unwrap_or_else(|_| "500".to_string()),
             ),
             ("detection.confidence_threshold", "0.35".to_string()),
+            ("detection.cooldown_seconds", "30".to_string()),
             ("detection.motion_enabled", "0".to_string()),
             ("detection.person_enabled", "1".to_string()),
             ("detection.face_enabled", "1".to_string()),
@@ -396,7 +402,8 @@ impl Database {
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
-                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0)
+                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
+                       COALESCE(c.ai_rtsp_url, '')
                 FROM cameras c
                 ORDER BY c.created_at DESC
             "#;
@@ -423,6 +430,7 @@ impl Database {
                         events_today: r.get(17)?,
                         lens_type: r.get(18)?,
                         rotation: r.get(19)?,
+                        ai_rtsp_url: r.get(20)?,
                     })
                 }) {
                     for item in rows.flatten() {
@@ -444,7 +452,8 @@ impl Database {
                        c.created_at, c.updated_at,
                        (SELECT COUNT(*) FROM recordings r WHERE r.camera_id = c.id AND r.status = 'recording') as active_recordings,
                        (SELECT COUNT(*) FROM events e WHERE e.camera_id = c.id AND e.timestamp > datetime('now', '-24 hours')) as events_today,
-                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0)
+                       COALESCE(c.lens_type, 'dual'), COALESCE(c.rotation, 0),
+                       COALESCE(c.ai_rtsp_url, '')
                 FROM cameras c
                 WHERE c.id = ?1
             "#;
@@ -470,6 +479,7 @@ impl Database {
                     events_today: r.get(17)?,
                     lens_type: r.get(18)?,
                     rotation: r.get(19)?,
+                    ai_rtsp_url: r.get(20)?,
                 })
             })
             .optional()

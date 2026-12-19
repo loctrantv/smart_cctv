@@ -26,6 +26,46 @@ pub struct DetectedObject {
     pub lens: u8,
 }
 
+/// How the lenses of a camera are arranged inside one video frame
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensLayout {
+    Single,
+    /// Two 16:9 frames, one above the other (8:9)
+    Stacked,
+    /// Two 16:9 frames next to each other (32:9)
+    SideBySide,
+}
+
+impl LensLayout {
+    pub fn of(width: u32, height: u32, is_single_lens: bool) -> Self {
+        let ratio = width as f64 / height.max(1) as f64;
+        if is_single_lens || (1.15..=2.6).contains(&ratio) {
+            Self::Single
+        } else if ratio < 1.15 {
+            Self::Stacked
+        } else {
+            Self::SideBySide
+        }
+    }
+
+    pub fn lens_count(self) -> usize {
+        if self == Self::Single {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Public lens number: 0 = single lens, 1 = top/left, 2 = bottom/right
+    pub fn lens_id(self, lens: usize) -> u8 {
+        if self == Self::Single {
+            0
+        } else {
+            lens as u8 + 1
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct YoloDetector {
     session: Arc<Mutex<Option<OnnxModel>>>,
@@ -107,79 +147,52 @@ impl YoloDetector {
         Ok(())
     }
 
-    /// Runs YOLOv8 once on the whole frame. For cameras configured as single-lens, whatever
-    /// their aspect ratio (a portrait stream must not be mistaken for a stacked dual-lens one).
-    pub fn detect_single_lens(&self, img: &RgbImage, conf_threshold: f32) -> Vec<DetectedObject> {
+    /// Detects on every lens, guessing the layout from the aspect ratio (used for test media).
+    pub fn detect_dual_lens(&self, img: &RgbImage, conf_threshold: f32) -> Vec<DetectedObject> {
+        let layout = LensLayout::of(img.width(), img.height(), false);
+        (0..layout.lens_count())
+            .flat_map(|lens| self.detect_lens(img, layout, lens, conf_threshold))
+            .collect()
+    }
+
+    /// Runs one YOLOv8 inference on a single lens (0-based) of the frame, so the aspect ratio is
+    /// never distorted. Boxes are returned in full-frame coordinates.
+    pub fn detect_lens(
+        &self,
+        img: &RgbImage,
+        layout: LensLayout,
+        lens: usize,
+        conf_threshold: f32,
+    ) -> Vec<DetectedObject> {
         let (width, height) = img.dimensions();
         if !self.is_loaded() || width < 64 || height < 64 {
             return Vec::new();
         }
-        self.infer_single_view(&DynamicImage::ImageRgb8(img.clone()), conf_threshold, 0)
-    }
-
-    /// Automatically splits a Dual-Lens 8:9 frame into Top 16:9 (Lens 1) and Bottom 16:9 (Lens 2)
-    /// in RAM (Zero-copy view) and runs YOLOv8 inference on each lens so aspect ratio is never distorted!
-    pub fn detect_dual_lens(&self, img: &RgbImage, conf_threshold: f32) -> Vec<DetectedObject> {
-        if !self.is_loaded() {
-            return Vec::new();
+        let second = lens == 1;
+        let (x, y, w, h) = match layout {
+            LensLayout::Single => (0, 0, width, height),
+            LensLayout::Stacked if second => (0, height / 2, width, height - height / 2),
+            LensLayout::Stacked => (0, 0, width, height / 2),
+            LensLayout::SideBySide if second => (width / 2, 0, width - width / 2, height),
+            LensLayout::SideBySide => (0, 0, width / 2, height),
+        };
+        let view = DynamicImage::ImageRgb8(img.view(x, y, w, h).to_image());
+        let mut dets = self.infer_single_view(&view, conf_threshold, layout.lens_id(lens));
+        let offset = if second { 0.5 } else { 0.0 };
+        for d in &mut dets {
+            match layout {
+                LensLayout::Single => {}
+                LensLayout::Stacked => {
+                    d.y = offset + d.y * 0.5;
+                    d.h *= 0.5;
+                }
+                LensLayout::SideBySide => {
+                    d.x = offset + d.x * 0.5;
+                    d.w *= 0.5;
+                }
+            }
         }
-
-        let (width, height) = img.dimensions();
-        if width < 64 || height < 64 {
-            return Vec::new();
-        }
-
-        let ratio = width as f64 / height as f64;
-        let is_vertical_dual = ratio < 1.15;
-        let is_horizontal_dual = ratio > 2.6;
-        let mut all_detections = Vec::new();
-
-        if is_vertical_dual {
-            let half_h = height / 2;
-            // Lens 1: Top 16:9 (y: 0 .. half_h)
-            let top_view = DynamicImage::ImageRgb8(img.view(0, 0, width, half_h).to_image());
-            let mut top_dets = self.infer_single_view(&top_view, conf_threshold, 1);
-            for d in &mut top_dets {
-                d.y *= 0.5;
-                d.h *= 0.5;
-            }
-            all_detections.extend(top_dets);
-
-            // Lens 2: Bottom 16:9 (y: half_h .. height)
-            let bot_view =
-                DynamicImage::ImageRgb8(img.view(0, half_h, width, height - half_h).to_image());
-            let mut bot_dets = self.infer_single_view(&bot_view, conf_threshold, 2);
-            for d in &mut bot_dets {
-                d.y = 0.5 + d.y * 0.5;
-                d.h *= 0.5;
-            }
-            all_detections.extend(bot_dets);
-        } else if is_horizontal_dual {
-            let half_w = width / 2;
-            // Lens 1: Left 16:9 (x: 0 .. half_w)
-            let left_view = DynamicImage::ImageRgb8(img.view(0, 0, half_w, height).to_image());
-            let mut left_dets = self.infer_single_view(&left_view, conf_threshold, 1);
-            for d in &mut left_dets {
-                d.x *= 0.5;
-                d.w *= 0.5;
-            }
-            all_detections.extend(left_dets);
-
-            // Lens 2: Right 16:9 (x: half_w .. width)
-            let right_view =
-                DynamicImage::ImageRgb8(img.view(half_w, 0, width - half_w, height).to_image());
-            let mut right_dets = self.infer_single_view(&right_view, conf_threshold, 2);
-            for d in &mut right_dets {
-                d.x = 0.5 + d.x * 0.5;
-                d.w *= 0.5;
-            }
-            all_detections.extend(right_dets);
-        } else {
-            let full_view = DynamicImage::ImageRgb8(img.clone());
-            all_detections.extend(self.infer_single_view(&full_view, conf_threshold, 0));
-        }
-
-        all_detections
+        dets
     }
 
     fn infer_single_view(

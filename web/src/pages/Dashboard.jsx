@@ -583,6 +583,7 @@ function AddCameraModal({ onClose, onAdded }) {
     name: '',
     rtsp_url: '',
     location: '',
+    ai_rtsp_url: '',
     lens_type: 'dual',
     rotation: 0,
   });

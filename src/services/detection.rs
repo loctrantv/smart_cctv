@@ -18,11 +18,14 @@ use uuid::Uuid;
 
 use crate::ai::{
     alpr::AlprEngine, audio_ai::classify_audio_signature, face::FaceEngine,
-    model_manager::ModelManager, tracker::MultiCameraTracker, yolo::YoloDetector,
+    model_manager::ModelManager, motion_gate::MotionGate, tracker::MultiCameraTracker,
+    yolo::{LensLayout, YoloDetector},
 };
 use crate::db::{CameraRow, Database};
 use crate::security::{resolve_safe_path, DetectionZone, TripwireLine};
-use crate::services::{go2rtc::Go2RtcClient, recording::RecordingManager};
+use crate::services::{
+    frame_reader::FrameReader, go2rtc::AI_STREAM_SUFFIX, recording::RecordingManager,
+};
 use crate::ws::WsHub;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -58,11 +61,66 @@ pub struct AiTestSummary {
     pub frames: Vec<AiTestFrameResult>,
 }
 
+/// Keep running YOLO on a lens this long after its last motion
+const MOTION_HOLD: Duration = Duration::from_secs(3);
+/// Without motion, still run YOLO this often: catches what the motion gate misses...
+const IDLE_SWEEP: Duration = Duration::from_secs(10);
+/// ...and confirms that motionless objects are still there (loitering, live boxes)
+const OCCUPIED_SWEEP: Duration = Duration::from_secs(5);
+/// Face & plate models are heavy and need not follow the YOLO frame rate
+const IDENTIFY_EVERY: Duration = Duration::from_secs(2);
+/// Pixel-motion events are tuned for frames this far apart
+const PIXEL_MOTION_EVERY: Duration = Duration::from_secs(2);
+/// The web UI drops live boxes after 4.5s without an update
+const LIVE_BOX_REFRESH: Duration = Duration::from_secs(2);
+
+/// What a vision worker remembers between two frames of its camera
+#[derive(Default)]
+struct VisionState {
+    gate: MotionGate,
+    last_motion: [Option<Instant>; 2],
+    last_inference: [Option<Instant>; 2],
+    /// Latest boxes of each lens, kept while that lens is skipped
+    live_boxes: [Vec<serde_json::Value>; 2],
+    last_broadcast: Option<Instant>,
+    last_identify: Option<Instant>,
+    motion_thumb: Option<Vec<u8>>,
+    motion_thumb_at: Option<Instant>,
+    last_event: Option<Instant>,
+}
+
+impl VisionState {
+    /// Forget everything about the picture, but keep the event cooldown running
+    fn reset(last_event: Option<Instant>) -> Self {
+        Self {
+            last_event,
+            ..Default::default()
+        }
+    }
+
+    fn lens_is_due(&self, lens: usize, now: Instant) -> bool {
+        let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t| now.duration_since(t) < d);
+        let sweep = if self.live_boxes[lens].is_empty() {
+            IDLE_SWEEP
+        } else {
+            OCCUPIED_SWEEP
+        };
+        within(self.last_motion[lens], MOTION_HOLD) || !within(self.last_inference[lens], sweep)
+    }
+}
+
+/// A decoded, upright frame and the work the motion gate found worth doing on it
+struct FramePlan {
+    img: DynamicImage,
+    layout: LensLayout,
+    lenses: Vec<usize>,
+    pixel_motion: Option<(f64, (f64, f64, f64, f64, u8))>,
+}
+
 #[derive(Clone)]
 pub struct DetectionEngine {
     db: Database,
     snapshots_path: PathBuf,
-    go2rtc: Go2RtcClient,
     go2rtc_rtsp_url: String,
     ws_hub: WsHub,
     recording_mgr: RecordingManager,
@@ -84,7 +142,6 @@ impl DetectionEngine {
         db: Database,
         snapshots_path: PathBuf,
         models_path: PathBuf,
-        go2rtc: Go2RtcClient,
         ws_hub: WsHub,
         go2rtc_rtsp_url: String,
         recording_mgr: RecordingManager,
@@ -97,7 +154,6 @@ impl DetectionEngine {
         Self {
             db,
             snapshots_path,
-            go2rtc,
             go2rtc_rtsp_url: go2rtc_rtsp_url.trim_end_matches('/').to_string(),
             ws_hub,
             recording_mgr,
@@ -684,61 +740,83 @@ impl DetectionEngine {
         );
 
         tokio::spawn(async move {
-            let mut prev_gray_thumb: Option<Vec<u8>> = None;
-            let mut last_event_time = Instant::now() - Duration::from_secs(60);
-            let mut jpeg_api_backoff_until = Instant::now();
+            let mut state = VisionState::default();
             let mut logged_first_frame = false;
-            let mut last_rotation = camera.rotation;
+            let mut view = (camera.rotation, camera.lens_type.clone());
+            let mut reader: Option<(FrameReader, (String, String, u64))> = None;
+            let mut stopped = false;
 
-            loop {
-                let interval_ms = engine
-                    .db
-                    .get_setting("detection.interval_ms", "2500")
-                    .parse::<u64>()
-                    .unwrap_or(2500)
-                    .clamp(500, 30000);
-
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {},
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-
-                if *rx.borrow() {
-                    break;
-                }
-
-                let Some(fresh_cam) = engine.db.get_camera(&cam_id) else {
+            while !stopped {
+                // Edited settings are picked up once per second, whatever the frame rate
+                let Some(cam) = engine.db.get_camera(&cam_id) else {
                     break;
                 };
-                if fresh_cam.enabled == 0 || fresh_cam.detection_enabled == 0 {
+                if cam.enabled == 0 || cam.detection_enabled == 0 {
                     break;
                 }
-                if fresh_cam.rotation != last_rotation {
-                    // The previous thumbnail has another orientation: diffing it would fake motion
-                    last_rotation = fresh_cam.rotation;
-                    prev_gray_thumb = None;
+                if view != (cam.rotation, cam.lens_type.clone()) {
+                    // The learnt background & boxes belong to another orientation
+                    view = (cam.rotation, cam.lens_type.clone());
+                    state = VisionState::reset(state.last_event);
                 }
 
-                engine
-                    .process_camera_frame(
-                        &fresh_cam,
-                        &mut prev_gray_thumb,
-                        &mut last_event_time,
-                        &mut jpeg_api_backoff_until,
-                        &mut logged_first_frame,
-                    )
-                    .await;
+                let interval_ms = engine
+                    .db
+                    .get_setting("detection.interval_ms", "500")
+                    .parse::<u64>()
+                    .unwrap_or(500)
+                    .clamp(200, 30000);
+                let source = (cam.rtsp_url.clone(), cam.ai_rtsp_url.clone(), interval_ms);
+                if reader.as_ref().map(|(_, s)| s) != Some(&source) {
+                    let mut urls = vec![format!("{}/{}", engine.go2rtc_rtsp_url, cam.stream_id)];
+                    if !cam.ai_rtsp_url.is_empty() {
+                        urls.insert(0, format!("{}{}", urls[0], AI_STREAM_SUFFIX));
+                    }
+                    let log = engine.ws_hub.clone();
+                    let new_reader = FrameReader::spawn(cam.name.clone(), urls, interval_ms, log);
+                    reader = Some((new_reader, source));
+                }
+                let Some((active, _)) = reader.as_mut() else {
+                    break;
+                };
+
+                let refresh_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                while tokio::time::Instant::now() < refresh_at {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            stopped = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(refresh_at) => break,
+                        Ok(()) = active.frames.changed() => {}
+                    }
+                    let Some(jpeg) = active.frames.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    if !logged_first_frame {
+                        logged_first_frame = true;
+                        engine.ws_hub.push_log(
+                            "INFO",
+                            "STREAM",
+                            format!(
+                                "Đã nhận khung hình đầu tiên của '{}' ({:.1} KB) — AI đang quét",
+                                cam.name,
+                                jpeg.len() as f64 / 1024.0
+                            ),
+                        );
+                    }
+                    state = engine.process_camera_frame(&cam, jpeg, state).await;
+                }
             }
 
-            engine
-                .visual_workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&cam_id);
+            // When stopped from outside, the entry is already gone or belongs to a newer worker
+            if !stopped {
+                engine
+                    .visual_workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&cam_id);
+            }
         });
     }
 
@@ -819,102 +897,68 @@ impl DetectionEngine {
         }
     }
 
-    /// Pure AI & Pixel-Diff Vision Pipeline:
-    /// 1. Pulls JPEG directly into RAM from go2rtc (with backoff to fast FFmpeg RTSP pipe)
-    /// 2. Acquires the AI semaphore asynchronously and offloads ALL CPU-heavy decoding & ONNX
-    ///    inference (Dual-Lens YOLOv8n, ByteTrack, SFace/ArcFace, ALPR) to `spawn_blocking`
-    ///    so Tokio async workers NEVER stall WebRTC / HLS / WebSocket live streams.
+    /// Vision pipeline for one frame:
+    /// 1. Decode it and let the cheap motion gate pick the lenses that need YOLO
+    /// 2. Only if there are any, wait for the AI semaphore and run the ONNX models
+    /// CPU-heavy work goes through `spawn_blocking` so live streams never stall.
     async fn process_camera_frame(
         &self,
         camera: &CameraRow,
-        prev_gray_thumb: &mut Option<Vec<u8>>,
-        last_event_time: &mut Instant,
-        jpeg_api_backoff_until: &mut Instant,
-        logged_first_frame: &mut bool,
-    ) {
-        let motion_enabled = self.db.get_setting("detection.motion_enabled", "0") == "1";
-        let person_enabled = self.db.get_setting("detection.person_enabled", "1") != "0";
-        let animal_enabled = self.db.get_setting("detection.animal_enabled", "1") != "0";
-        let vehicle_enabled = self.db.get_setting("detection.vehicle_enabled", "1") != "0";
-
-        if !motion_enabled && !person_enabled && !animal_enabled && !vehicle_enabled {
-            return;
-        }
-
-        // 1. Fetch JPEG bytes directly into RAM without stalling go2rtc
-        let now = Instant::now();
-        let mut jpeg_bytes = if now >= *jpeg_api_backoff_until {
-            match self.go2rtc.fetch_jpeg_frame(&camera.stream_id).await {
-                Some(b) => Some(b),
-                None => {
-                    // Back off `/api/frame.jpeg` for 60s when stream has no MJPEG track
-                    *jpeg_api_backoff_until = now + Duration::from_secs(60);
-                    None
-                }
+        jpeg: Arc<Vec<u8>>,
+        state: VisionState,
+    ) -> VisionState {
+        let last_event = state.last_event;
+        let (engine, cam) = (self.clone(), camera.clone());
+        let planned =
+            tokio::task::spawn_blocking(move || engine.plan_frame_blocking(&cam, &jpeg, state))
+                .await;
+        let (mut state, plan) = match planned {
+            Ok((state, Some(plan))) => (state, plan),
+            Ok((state, None)) => return state,
+            Err(e) => {
+                tracing::error!("[AI DET] Frame planning failed for {}: {}", camera.name, e);
+                return VisionState::reset(last_event);
             }
-        } else {
-            None
         };
 
-        if jpeg_bytes.is_none() {
-            let rtsp_url = format!("{}/{}", self.go2rtc_rtsp_url, camera.stream_id);
-            jpeg_bytes = capture_rtsp_jpeg_in_memory(&rtsp_url).await;
-        }
-
-        let Some(jpeg_bytes) = jpeg_bytes else {
-            return;
-        };
-
-        if !*logged_first_frame {
-            *logged_first_frame = true;
-            self.ws_hub.push_log(
-                "INFO",
-                "STREAM",
-                format!(
-                    "Đã tách khung hình đầu tiên cho '{}' ({:.1} KB) — AI đang quét",
-                    camera.name,
-                    jpeg_bytes.len() as f64 / 1024.0
-                ),
-            );
-        }
-
-        // Acquire single-permit AI semaphore asynchronously so multiple cameras never
-        // spike CPU/RAM simultaneously or starve Axum live stream proxies.
-        let Ok(Ok(_permit)) = tokio::time::timeout(
+        // Single permit: several cameras never spike the CPU together or starve live streams
+        let Ok(Ok(permit)) = tokio::time::timeout(
             Duration::from_secs(10),
             self.ai_semaphore.clone().acquire_owned(),
         )
         .await
         else {
-            return;
+            return state;
         };
 
-        let engine = self.clone();
-        let cam_clone = camera.clone();
-        let prev_gray_in = prev_gray_thumb.take();
         let cooldown_secs = self
             .db
             .get_setting("detection.cooldown_seconds", "30")
             .parse::<u64>()
             .unwrap_or(30)
             .clamp(5, 300);
-        let can_save_event = last_event_time.elapsed() >= Duration::from_secs(cooldown_secs);
+        let can_save_event =
+            last_event.map_or(true, |t| t.elapsed() >= Duration::from_secs(cooldown_secs));
 
-        let blocking_res = tokio::task::spawn_blocking(move || {
-            engine.analyze_frame_blocking(&cam_clone, &jpeg_bytes, prev_gray_in, can_save_event)
+        let (engine, cam) = (self.clone(), camera.clone());
+        let analyzed = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (saved, rec) =
+                engine.analyze_frame_blocking(&cam, plan, &mut state, can_save_event);
+            (state, saved, rec)
         })
         .await;
 
-        match blocking_res {
-            Ok((next_prev_gray, saved_event, motion_rec_duration)) => {
-                *prev_gray_thumb = next_prev_gray;
+        match analyzed {
+            Ok((mut state, saved_event, motion_rec_duration)) => {
                 if saved_event {
-                    *last_event_time = Instant::now();
+                    state.last_event = Some(Instant::now());
                 }
                 if let Some(dur) = motion_rec_duration {
                     self.recording_mgr
-                        .start_motion_recording(camera.clone(), dur);
+                        .start_event_recording(camera.clone(), dur);
                 }
+                state
             }
             Err(e) => {
                 tracing::error!(
@@ -922,42 +966,128 @@ impl DetectionEngine {
                     camera.name,
                     e
                 );
+                VisionState::reset(last_event)
             }
         }
     }
 
-    /// Runs synchronously on Tokio's dedicated blocking thread pool (`spawn_blocking`).
-    /// Returns `(next_prev_gray_thumb, saved_event, optional_motion_recording_duration)`.
-    fn analyze_frame_blocking(
+    /// Decodes the frame and decides what to run on it; `None` when there is nothing to do.
+    fn plan_frame_blocking(
         &self,
         camera: &CameraRow,
-        jpeg_bytes: &[u8],
-        mut prev_gray_thumb: Option<Vec<u8>>,
-        can_save_event: bool,
-    ) -> (Option<Vec<u8>>, bool, Option<u64>) {
-        let Ok(dyn_img) = image::load_from_memory(jpeg_bytes) else {
-            return (prev_gray_thumb, false, None);
+        jpeg: &[u8],
+        mut state: VisionState,
+    ) -> (VisionState, Option<FramePlan>) {
+        let enabled = |key: &str| self.db.get_setting(key, "1") != "0";
+        let any_object_ai = enabled("detection.person_enabled")
+            || enabled("detection.animal_enabled")
+            || enabled("detection.vehicle_enabled");
+        let motion_enabled = self.db.get_setting("detection.motion_enabled", "0") == "1";
+        if !any_object_ai && !motion_enabled {
+            return (state, None);
+        }
+
+        let Ok(img) = image::load_from_memory(jpeg) else {
+            return (state, None);
         };
         // Rotate first so AI sees upright subjects and zones, boxes & snapshots all share
         // the coordinate system of the frame the user sees.
-        let dyn_img = match camera.rotation {
-            90 => dyn_img.rotate90(),
-            180 => dyn_img.rotate180(),
-            270 => dyn_img.rotate270(),
-            _ => dyn_img,
+        let img = match camera.rotation {
+            90 => img.rotate90(),
+            180 => img.rotate180(),
+            270 => img.rotate270(),
+            _ => img,
         };
         let is_single_lens = camera.lens_type == "single";
-        let rgb_img = dyn_img.to_rgb8();
+        let layout = LensLayout::of(img.width(), img.height(), is_single_lens);
+        let now = Instant::now();
+
+        let mut lenses = Vec::new();
+        if any_object_ai {
+            if self.yolo.is_loaded() {
+                let osd_on_sides = camera.rotation % 180 != 0;
+                let moved = state.gate.update(&img, layout, osd_on_sides, now);
+                for lens in 0..layout.lens_count() {
+                    if moved[lens] {
+                        state.last_motion[lens] = Some(now);
+                    }
+                    if state.lens_is_due(lens, now) {
+                        lenses.push(lens);
+                    }
+                }
+            } else if !self.warned_yolo_missing.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "[AI DET] YOLOv8n model chưa được nạp vào bộ nhớ (hãy tải model 'yolov8n' trong Cài đặt -> Phát hiện AI hoặc kiểm tra log nạp ONNX)."
+                );
+            }
+        }
+
+        let mut pixel_motion = None;
+        let motion_check_due = state
+            .motion_thumb_at
+            .map_or(true, |t| now.duration_since(t) >= PIXEL_MOTION_EVERY);
+        if motion_enabled && motion_check_due {
+            let zones: Vec<DetectionZone> =
+                serde_json::from_str(&camera.detection_zone).unwrap_or_default();
+            state.motion_thumb_at = Some(now);
+            let (score, bbox) =
+                compute_frame_motion_diff(&img, &mut state.motion_thumb, &zones, is_single_lens);
+            pixel_motion = bbox.filter(|_| score >= 0.012).map(|b| (score, b));
+        }
+
+        if lenses.is_empty() && pixel_motion.is_none() {
+            let has_boxes = state.live_boxes.iter().any(|b| !b.is_empty());
+            let stale = state
+                .last_broadcast
+                .map_or(true, |t| now.duration_since(t) >= LIVE_BOX_REFRESH);
+            if has_boxes && stale {
+                self.broadcast_live_boxes(camera, &mut state, &[]);
+            }
+            return (state, None);
+        }
+        let plan = FramePlan {
+            img,
+            layout,
+            lenses,
+            pixel_motion,
+        };
+        (state, Some(plan))
+    }
+
+    /// Send the current boxes of all lenses (plus `extra` one-off boxes) to the live video overlay
+    fn broadcast_live_boxes(
+        &self,
+        camera: &CameraRow,
+        state: &mut VisionState,
+        extra: &[serde_json::Value],
+    ) {
+        state.last_broadcast = Some(Instant::now());
+        let boxes: Vec<_> = state.live_boxes.iter().flatten().chain(extra).collect();
+        self.ws_hub.broadcast(json!({
+            "type": "ai_detections",
+            "camera_id": camera.id,
+            "timestamp": crate::auth::now_ms(),
+            "boxes": boxes
+        }));
+    }
+
+    /// Runs synchronously on Tokio's dedicated blocking thread pool (`spawn_blocking`).
+    /// Returns `(saved_event, optional_event_recording_duration)`. The latter is independent of the
+    /// event cooldown: it starts a clip, or extends the running one while the object is present.
+    fn analyze_frame_blocking(
+        &self,
+        camera: &CameraRow,
+        plan: FramePlan,
+        state: &mut VisionState,
+        can_save_event: bool,
+    ) -> (bool, Option<u64>) {
+        let rgb_img = plan.img.into_rgb8();
 
         // Parse configured zones & tripwires
         let zones: Vec<DetectionZone> =
             serde_json::from_str(&camera.detection_zone).unwrap_or_default();
         let tripwires: Vec<TripwireLine> =
             serde_json::from_str(&camera.tripwire_config).unwrap_or_default();
-
-        // 2. Fast Luma Frame-Differencing + Motion Centroid Bounding Box in RAM (< 0.15ms)
-        let (motion_diff_score, motion_bbox) =
-            compute_frame_motion_diff(&dyn_img, &mut prev_gray_thumb, &zones, is_single_lens);
 
         let conf_thresh = self
             .db
@@ -966,7 +1096,6 @@ impl DetectionEngine {
             .unwrap_or(0.35)
             .clamp(0.15, 0.90);
 
-        let motion_enabled = self.db.get_setting("detection.motion_enabled", "0") == "1";
         let person_enabled = self.db.get_setting("detection.person_enabled", "1") != "0";
         let face_enabled = self.db.get_setting("detection.face_enabled", "1") != "0";
         let animal_enabled = self.db.get_setting("detection.animal_enabled", "1") != "0";
@@ -982,169 +1111,197 @@ impl DetectionEngine {
             (f64, f64, f64, f64),
             String,
         )> = Vec::new();
-        let mut live_boxes_json = Vec::new();
 
-        let any_object_ai = person_enabled || animal_enabled || vehicle_enabled;
-
-        // 3. YOLOv8n Dual-Lens Object Detection (Person / Vehicle / Animal)
-        if any_object_ai {
-            if self.yolo.is_loaded() {
-                let raw_detections = if is_single_lens {
-                    self.yolo.detect_single_lens(&rgb_img, conf_thresh)
-                } else {
-                    self.yolo.detect_dual_lens(&rgb_img, conf_thresh)
-                };
-                let detections: Vec<_> = raw_detections
-                    .into_iter()
-                    .filter(|d| match d.category.as_str() {
-                        "person" => person_enabled,
-                        "animal" => animal_enabled,
-                        "vehicle" => vehicle_enabled,
-                        _ => true,
-                    })
-                    .collect();
-
-                // Evaluate ByteTrack Tripwire Line Crossing & Zone Intrusion / Loitering
-                if tripwire_enabled && (!tripwires.is_empty() || !zones.is_empty()) {
-                    let rule_alerts = self.tracker.update_and_evaluate(
-                        &camera.id,
-                        &detections,
-                        &zones,
-                        &tripwires,
-                    );
-                    for rule in rule_alerts {
-                        triggered_events.push((
-                            rule.event_type,
-                            rule.label,
-                            rule.confidence as f64,
-                            None,
-                            (rule.bbox_x, rule.bbox_y, rule.bbox_w, rule.bbox_h),
-                            json!({ "track_id": rule.track_id }).to_string(),
-                        ));
-                    }
-                }
-
-                // Only query known faces from SQLite when Person + Face AI is enabled AND a person was detected
-                let has_person = detections.iter().any(|d| d.category == "person");
-                let known_faces = if person_enabled && face_enabled && has_person {
-                    self.db.list_faces()
-                } else {
-                    Vec::new()
-                };
-                let face_threshold = self.face_engine.recommended_threshold();
-
-                for det in &detections {
-                    let foot_in = is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.85, &zones);
-                    let center_in =
-                        is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.5, &zones);
-                    if !foot_in && !center_in {
-                        continue;
-                    }
-
-                    let mut box_type = det.category.clone();
-                    let mut box_label = det.label.clone();
-                    let mut box_conf = det.confidence as f64;
-
-                    // Tier 3A: If person detected -> Run Face Recognition (SFace/ArcFace Cosine Match)
-                    if det.category == "person" && face_enabled && !known_faces.is_empty() {
-                        if let Some(face_match) = self.face_engine.match_person_crop(
-                            &rgb_img,
-                            det.x,
-                            det.y,
-                            det.w,
-                            det.h,
-                            &known_faces,
-                            face_threshold,
-                        ) {
-                            box_type = "face".to_string();
-                            box_label = face_match.name.clone();
-                            box_conf = face_match.similarity as f64;
-
-                            triggered_events.push((
-                                "face".to_string(),
-                                face_match.name.clone(),
-                                face_match.similarity as f64,
-                                Some(face_match.face_id),
-                                (det.x, det.y, det.w, det.h),
-                                json!({ "lens": det.lens }).to_string(),
-                            ));
-                        }
-                    }
-
-                    // Tier 3B: If vehicle detected -> Run ALPR License Plate Recognition
-                    if det.category == "vehicle" && plate_enabled && self.alpr_engine.is_loaded() {
-                        if let Some(plate) = self.alpr_engine.recognize_from_vehicle_crop(
-                            &rgb_img, det.x, det.y, det.w, det.h,
-                        ) {
-                            live_boxes_json.push(json!({
-                                "type": "plate",
-                                "label": plate.plate_number,
-                                "confidence": plate.confidence,
-                                "x": plate.x,
-                                "y": plate.y,
-                                "w": plate.w,
-                                "h": plate.h,
-                                "lens": det.lens
-                            }));
-                            triggered_events.push((
-                                "plate".to_string(),
-                                plate.plate_number.clone(),
-                                plate.confidence as f64,
-                                None,
-                                (plate.x, plate.y, plate.w, plate.h),
-                                json!({ "vehicle_type": det.label, "lens": det.lens }).to_string(),
-                            ));
-                        }
-                    }
-
-                    live_boxes_json.push(json!({
-                        "type": box_type,
-                        "label": box_label,
-                        "confidence": box_conf,
-                        "x": det.x,
-                        "y": det.y,
-                        "w": det.w,
-                        "h": det.h,
-                        "lens": det.lens
-                    }));
-
-                    if box_type != "face" {
-                        let lens_label = if det.lens == 1 {
-                            format!("{} (Mắt 1)", det.label)
-                        } else if det.lens == 2 {
-                            format!("{} (Mắt 2)", det.label)
-                        } else {
-                            det.label.clone()
-                        };
-
-                        triggered_events.push((
-                            det.category.clone(),
-                            lens_label,
-                            det.confidence as f64,
-                            None,
-                            (det.x, det.y, det.w, det.h),
-                            json!({ "lens": det.lens, "class": det.label }).to_string(),
-                        ));
-                    }
-                }
-
-                // Broadcast real-time AI Bounding Boxes to live stream VideoPlayer HUD!
-                self.ws_hub.broadcast(json!({
-                    "type": "ai_detections",
-                    "camera_id": camera.id,
-                    "timestamp": crate::auth::now_ms(),
-                    "boxes": live_boxes_json
-                }));
-            } else if !self.warned_yolo_missing.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "[AI DET] YOLOv8n model chưa được nạp vào bộ nhớ (hãy tải model 'yolov8n' trong Cài đặt -> Phát hiện AI hoặc kiểm tra log nạp ONNX)."
-                );
+        // YOLOv8n Object Detection (Person / Vehicle / Animal), only on the lenses that need it
+        if !plan.lenses.is_empty() {
+            let mut previous_boxes = Vec::new();
+            let mut raw_detections = Vec::new();
+            for &lens in &plan.lenses {
+                raw_detections.extend(self.yolo.detect_lens(
+                    &rgb_img,
+                    plan.layout,
+                    lens,
+                    conf_thresh,
+                ));
+                previous_boxes.append(&mut state.live_boxes[lens]);
+                state.last_inference[lens] = Some(Instant::now());
             }
+            let identify = state
+                .last_identify
+                .map_or(true, |t| t.elapsed() >= IDENTIFY_EVERY);
+            let mut identified = false;
+            let detections: Vec<_> = raw_detections
+                .into_iter()
+                .filter(|d| match d.category.as_str() {
+                    "person" => person_enabled,
+                    "animal" => animal_enabled,
+                    "vehicle" => vehicle_enabled,
+                    _ => true,
+                })
+                .collect();
+
+            // Evaluate ByteTrack Tripwire Line Crossing & Zone Intrusion / Loitering
+            if tripwire_enabled && (!tripwires.is_empty() || !zones.is_empty()) {
+                let rule_alerts = self.tracker.update_and_evaluate(
+                    &camera.id,
+                    &detections,
+                    &zones,
+                    &tripwires,
+                );
+                for rule in rule_alerts {
+                    triggered_events.push((
+                        rule.event_type,
+                        rule.label,
+                        rule.confidence as f64,
+                        None,
+                        (rule.bbox_x, rule.bbox_y, rule.bbox_w, rule.bbox_h),
+                        json!({ "track_id": rule.track_id }).to_string(),
+                    ));
+                }
+            }
+
+            // Only query known faces from SQLite when Person + Face AI is enabled AND a person was detected
+            let has_person = detections.iter().any(|d| d.category == "person");
+            let known_faces = if identify && face_enabled && has_person {
+                self.db.list_faces()
+            } else {
+                Vec::new()
+            };
+            let face_threshold = self.face_engine.recommended_threshold();
+
+            for det in &detections {
+                let foot_in = is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.85, &zones);
+                let center_in =
+                    is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.5, &zones);
+                if !foot_in && !center_in {
+                    continue;
+                }
+
+                let mut box_type = det.category.clone();
+                let mut box_label = det.label.clone();
+                let mut box_conf = det.confidence as f64;
+                let lens_boxes = &mut state.live_boxes[det.lens.saturating_sub(1) as usize];
+
+                // Between two identifications, keep showing the name / plate found last time
+                if !identify {
+                    for old in &previous_boxes {
+                        let num = |k: &str| old[k].as_f64().unwrap_or(0.0);
+                        let (cx, cy) = (num("x") + num("w") * 0.5, num("y") + num("h") * 0.5);
+                        let inside = cx >= det.x
+                            && cx <= det.x + det.w
+                            && cy >= det.y
+                            && cy <= det.y + det.h;
+                        if !inside {
+                            continue;
+                        }
+                        if det.category == "person" && old["type"] == "face" {
+                            box_type = "face".to_string();
+                            box_label = old["label"].as_str().unwrap_or_default().to_string();
+                            box_conf = num("confidence");
+                        } else if det.category == "vehicle" && old["type"] == "plate" {
+                            lens_boxes.push(old.clone());
+                        }
+                    }
+                }
+                // Tier 3A: If person detected -> Run Face Recognition (SFace/ArcFace Cosine Match)
+                if det.category == "person" && !known_faces.is_empty() {
+                    identified = true;
+                    if let Some(face_match) = self.face_engine.match_person_crop(
+                        &rgb_img,
+                        det.x,
+                        det.y,
+                        det.w,
+                        det.h,
+                        &known_faces,
+                        face_threshold,
+                    ) {
+                        box_type = "face".to_string();
+                        box_label = face_match.name.clone();
+                        box_conf = face_match.similarity as f64;
+
+                        triggered_events.push((
+                            "face".to_string(),
+                            face_match.name.clone(),
+                            face_match.similarity as f64,
+                            Some(face_match.face_id),
+                            (det.x, det.y, det.w, det.h),
+                            json!({ "lens": det.lens }).to_string(),
+                        ));
+                    }
+                }
+
+                // Tier 3B: If vehicle detected -> Run ALPR License Plate Recognition
+                if identify
+                    && det.category == "vehicle"
+                    && plate_enabled
+                    && self.alpr_engine.is_loaded()
+                {
+                    identified = true;
+                    if let Some(plate) = self.alpr_engine.recognize_from_vehicle_crop(
+                        &rgb_img, det.x, det.y, det.w, det.h,
+                    ) {
+                        lens_boxes.push(json!({
+                            "type": "plate",
+                            "label": plate.plate_number,
+                            "confidence": plate.confidence,
+                            "x": plate.x,
+                            "y": plate.y,
+                            "w": plate.w,
+                            "h": plate.h,
+                            "lens": det.lens
+                        }));
+                        triggered_events.push((
+                            "plate".to_string(),
+                            plate.plate_number.clone(),
+                            plate.confidence as f64,
+                            None,
+                            (plate.x, plate.y, plate.w, plate.h),
+                            json!({ "vehicle_type": det.label, "lens": det.lens }).to_string(),
+                        ));
+                    }
+                }
+
+                lens_boxes.push(json!({
+                    "type": box_type,
+                    "label": box_label,
+                    "confidence": box_conf,
+                    "x": det.x,
+                    "y": det.y,
+                    "w": det.w,
+                    "h": det.h,
+                    "lens": det.lens
+                }));
+
+                if box_type != "face" {
+                    let lens_label = if det.lens == 1 {
+                        format!("{} (Mắt 1)", det.label)
+                    } else if det.lens == 2 {
+                        format!("{} (Mắt 2)", det.label)
+                    } else {
+                        det.label.clone()
+                    };
+
+                    triggered_events.push((
+                        det.category.clone(),
+                        lens_label,
+                        det.confidence as f64,
+                        None,
+                        (det.x, det.y, det.w, det.h),
+                        json!({ "lens": det.lens, "class": det.label }).to_string(),
+                    ));
+                }
+            }
+
+            if identified {
+                state.last_identify = Some(Instant::now());
+            }
+            // Broadcast real-time AI Bounding Boxes to live stream VideoPlayer HUD!
+            self.broadcast_live_boxes(camera, state, &[]);
         }
 
-        // 4. Optional Pixel-Motion Detection (ONLY runs if user explicitly enabled `detection.motion_enabled == "1"`)
-        if motion_enabled && triggered_events.is_empty() && motion_diff_score >= 0.012 {
-            if let Some((mx, my, mw, mh, lens_id)) = motion_bbox {
+        // Optional Pixel-Motion Detection (ONLY runs if user explicitly enabled `detection.motion_enabled == "1"`)
+        if triggered_events.is_empty() {
+            if let Some((motion_diff_score, (mx, my, mw, mh, lens_id))) = plan.pixel_motion {
                 // Reject full-screen exposure/lighting shifts (area > 40% of single lens)
                 if mw * mh <= 0.22 {
                     let conf = (motion_diff_score * 18.0).clamp(0.55, 0.96);
@@ -1154,7 +1311,7 @@ impl DetectionEngine {
                         _ => "Chuyển động",
                     };
 
-                    live_boxes_json.push(json!({
+                    let motion_box = json!({
                         "type": "motion",
                         "label": lens_tag,
                         "confidence": conf,
@@ -1163,14 +1320,8 @@ impl DetectionEngine {
                         "w": mw,
                         "h": mh,
                         "lens": lens_id
-                    }));
-
-                    self.ws_hub.broadcast(json!({
-                        "type": "ai_detections",
-                        "camera_id": camera.id,
-                        "timestamp": crate::auth::now_ms(),
-                        "boxes": live_boxes_json
-                    }));
+                    });
+                    self.broadcast_live_boxes(camera, state, &[motion_box]);
 
                     triggered_events.push((
                         "motion".to_string(),
@@ -1184,8 +1335,34 @@ impl DetectionEngine {
             }
         }
 
-        if triggered_events.is_empty() || !can_save_event {
-            return (prev_gray_thumb, false, None);
+        if triggered_events.is_empty() {
+            return (false, None);
+        }
+
+        // A parked vehicle is no reason to record day and night: vehicles count only with motion
+        let recently_moved = state
+            .last_motion
+            .iter()
+            .flatten()
+            .any(|t| t.elapsed() < MOTION_HOLD);
+        let worth_recording = recently_moved
+            || triggered_events
+                .iter()
+                .any(|e| e.0 != "vehicle" && e.0 != "plate");
+        let rec_duration = if worth_recording
+            && self.db.get_setting("recording.on_motion_enabled", "0") == "1"
+        {
+            Some(
+                self.db
+                    .get_setting("recording.on_motion_duration", "30")
+                    .parse::<u64>()
+                    .unwrap_or(30),
+            )
+        } else {
+            None
+        };
+        if !can_save_event {
+            return (false, rec_duration);
         }
 
         // Draw vivid AI Bounding Boxes + Corner Brackets directly onto the snapshot image in RAM before saving!
@@ -1211,10 +1388,7 @@ impl DetectionEngine {
         let rel_snap_path = format!("{}/{}", camera.id, snap_name);
 
         if annotated_img.save(&snap_full_path).is_err() {
-            // Fallback to raw JPEG bytes if encoding fails
-            if fs::write(&snap_full_path, jpeg_bytes).is_err() {
-                return (prev_gray_thumb, false, None);
-            }
+            return (false, rec_duration);
         }
 
         // Prioritize the most important event and deduplicate identical events in the same frame
@@ -1258,19 +1432,8 @@ impl DetectionEngine {
             );
         }
 
-        let motion_rec_dur = if self.db.get_setting("recording.on_motion_enabled", "0") == "1" {
-            Some(
-                self.db
-                    .get_setting("recording.on_motion_duration", "30")
-                    .parse::<u64>()
-                    .unwrap_or(30),
-            )
-        } else {
-            None
-        };
-
         cleanup_camera_snapshots(&cam_snap_dir, 150);
-        (prev_gray_thumb, true, motion_rec_dur)
+        (true, rec_duration)
     }
 
     async fn process_camera_audio(&self, camera: &CameraRow) {
@@ -1317,7 +1480,7 @@ impl DetectionEngine {
                     .parse::<u64>()
                     .unwrap_or(30);
                 self.recording_mgr
-                    .start_sound_recording(camera.clone(), dur);
+                    .start_event_recording(camera.clone(), dur);
             }
         }
     }
@@ -1599,69 +1762,6 @@ fn compute_frame_motion_diff(
     let bh = (((max_cy - min_cy + 1) as f64) / bh_cells as f64).clamp(0.06, 0.48);
 
     (score, Some((bx, by, bw, bh, lens_id)))
-}
-
-async fn capture_rtsp_jpeg_in_memory(rtsp_url: &str) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-rtsp_transport",
-        "tcp",
-        "-i",
-        rtsp_url,
-        "-frames:v",
-        "1",
-        "-strict",
-        "-1",
-        "-pix_fmt",
-        "yuvj420p",
-        "-q:v",
-        "4",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "mjpeg",
-        "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("[AI DET] Failed to spawn ffmpeg for {}: {}", rtsp_url, e);
-            return None;
-        }
-    };
-    let out = match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            tracing::warn!("[AI DET] ffmpeg wait error for {}: {}", rtsp_url, e);
-            return None;
-        }
-        Err(_) => {
-            tracing::warn!("[AI DET] ffmpeg frame capture timed out (10s) for {}", rtsp_url);
-            return None;
-        }
-    };
-    if out.status.success() && out.stdout.len() > 1000 {
-        Some(out.stdout)
-    } else {
-        let err_msg = String::from_utf8_lossy(&out.stderr);
-        let trimmed = err_msg.trim();
-        if !trimmed.is_empty() {
-            tracing::warn!(
-                "[AI DET] ffmpeg frame capture failed for {}: {}",
-                rtsp_url,
-                trimmed
-            );
-        }
-        None
-    }
 }
 
 async fn measure_audio_signature(rtsp_url: &str) -> Option<(f64, f64, f64)> {

@@ -63,6 +63,7 @@ export default function SettingsPage() {
     name: '',
     location: '',
     rtsp_url: '',
+    ai_rtsp_url: '',
     lens_type: 'dual',
     rotation: 0,
   });
@@ -189,6 +190,7 @@ export default function SettingsPage() {
       name: cam.name || '',
       location: cam.location || '',
       rtsp_url: '',
+      ai_rtsp_url: cam.ai_rtsp_url || '',
       lens_type: cam.lens_type || 'dual',
       rotation: cam.rotation || 0,
     });
@@ -200,6 +202,7 @@ export default function SettingsPage() {
       const payload = {
         name: camForm.name,
         location: camForm.location,
+        ai_rtsp_url: camForm.ai_rtsp_url.trim(),
         lens_type: camForm.lens_type,
         rotation: camForm.rotation,
         ...remapAiRegions(cam, camForm.rotation),
@@ -591,11 +594,11 @@ export default function SettingsPage() {
               <div className="vms-grid-3">
                 <TechNumberInput
                   label="Chu kỳ quét khung hình"
-                  hint="Giá trị nhỏ = phát hiện nhanh hơn (Khuyến nghị: 2000 – 3000 ms)"
-                  value={settings['detection.interval_ms'] || '2500'}
-                  min={500}
+                  hint="500 ms = tối đa 2 khung/giây (Khuyến nghị: 500 ms). Chỉ giảm thêm nếu CPU đủ mạnh: tốc độ thật bị giới hạn bởi thời gian chạy YOLO"
+                  value={settings['detection.interval_ms'] || '500'}
+                  min={200}
                   max={30000}
-                  step={500}
+                  step={100}
                   unit="ms"
                   onChange={(val) =>
                     setSettings({ ...settings, 'detection.interval_ms': val })
@@ -691,9 +694,10 @@ export default function SettingsPage() {
               </div>
 
               <TechNumberInput
-                label="Thời lượng đoạn video sự kiện"
+                label="Ghi thêm sau lần cuối thấy đối tượng"
+                hint="Video tự kéo dài khi đối tượng còn trong khung hình, rồi ghi thêm khoảng thời gian này. Xe đỗ yên không kéo dài video"
                 value={settings['recording.on_motion_duration'] || '30'}
-                min={5}
+                min={10}
                 max={300}
                 step={5}
                 unit="GIÂY"
@@ -981,9 +985,10 @@ export default function SettingsPage() {
             </div>
 
             <TechNumberInput
-              label="Thời lượng quay video âm thanh"
+              label="Ghi thêm sau lần cuối có âm thanh lạ"
+              hint="Video tự kéo dài khi âm thanh còn tiếp diễn"
               value={settings['sound.recording_duration'] || '30'}
-              min={5}
+              min={10}
               max={300}
               step={5}
               unit="GIÂY"

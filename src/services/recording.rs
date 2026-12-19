@@ -3,22 +3,31 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Local;
 use rusqlite::params;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::db::{CameraRow, Database};
 use crate::security::resolve_safe_path;
 use crate::ws::WsHub;
 
+/// When a recording ends; `None` = continuous, until stopped
+type RecordUntil = Option<Instant>;
+
+/// Must outlast the 5s between two checks of a motionless object (plus inference queueing),
+/// otherwise the clip would end while the object is still there
+const MIN_EVENT_TAIL_SECS: u64 = 10;
+
 struct ActiveRecSession {
-    stop_tx: Option<oneshot::Sender<()>>,
+    id: Uuid,
+    until: watch::Sender<RecordUntil>,
 }
 
 #[derive(Clone)]
@@ -101,54 +110,83 @@ impl RecordingManager {
         self.sessions.lock().unwrap().contains_key(camera_id)
     }
 
+    /// Records until stopped. A running event clip carries on as a continuous recording.
     pub fn start_recording(&self, camera: CameraRow) {
-        self.spawn_worker(camera, None, "continuous");
+        self.start_or_extend(camera, None);
     }
 
-    pub fn start_motion_recording(&self, camera: CameraRow, duration_secs: u64) {
-        let safe_dur = duration_secs.clamp(5, 300);
-        self.spawn_worker(camera, Some(safe_dur), "motion");
+    /// Records until `duration_secs` after the last call: every call made while the event lasts
+    /// pushes the end of the clip further back.
+    pub fn start_event_recording(&self, camera: CameraRow, duration_secs: u64) {
+        let tail = Duration::from_secs(duration_secs.clamp(MIN_EVENT_TAIL_SECS, 300));
+        self.start_or_extend(camera, Some(Instant::now() + tail));
     }
 
-    pub fn start_sound_recording(&self, camera: CameraRow, duration_secs: u64) {
-        let safe_dur = duration_secs.clamp(5, 300);
-        self.spawn_worker(camera, Some(safe_dur), "sound");
-    }
-
-    fn spawn_worker(&self, camera: CameraRow, fixed_duration: Option<u64>, mode: &str) {
-        {
-            let guard = self.sessions.lock().unwrap();
-            if guard.contains_key(&camera.id) {
+    fn start_or_extend(&self, camera: CameraRow, until: RecordUntil) {
+        let (session_id, until_rx) = {
+            let mut guard = self.sessions.lock().unwrap();
+            if let Some(session) = guard.get(&camera.id) {
+                session.until.send_if_modified(|current| {
+                    let next = match (*current, until) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None, // continuous wins over any event
+                    };
+                    std::mem::replace(current, next) != next
+                });
                 return;
             }
-        }
-
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-
-        {
-            let mut guard = self.sessions.lock().unwrap();
+            let (until_tx, until_rx) = watch::channel(until);
+            let id = Uuid::new_v4();
             guard.insert(
                 camera.id.clone(),
                 ActiveRecSession {
-                    stop_tx: Some(stop_tx),
+                    id,
+                    until: until_tx,
                 },
             );
-        }
+            (id, until_rx)
+        };
+        self.spawn_worker(camera, session_id, until_rx);
+    }
 
+    /// Ends the session if its time is up. Checked under the lock, so a trigger arriving at the
+    /// same moment either extends this session or starts a new one, but is never lost.
+    fn end_if_expired(&self, camera_id: &str, session_id: Uuid) -> bool {
+        let mut guard = self.sessions.lock().unwrap();
+        match guard.get(camera_id) {
+            Some(s) if s.id == session_id => {
+                let expired = s.until.borrow().is_some_and(|t| Instant::now() >= t);
+                if expired {
+                    guard.remove(camera_id);
+                }
+                expired
+            }
+            _ => true,
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        camera: CameraRow,
+        session_id: Uuid,
+        mut until_rx: watch::Receiver<RecordUntil>,
+    ) {
         let mgr = self.clone();
-        let mode_str = mode.to_string();
 
         tokio::spawn(async move {
             loop {
-                let seg_duration = fixed_duration.unwrap_or_else(|| {
-                    let mins = mgr
+                if mgr.end_if_expired(&camera.id, session_id) {
+                    break;
+                }
+
+                // Upper limit of one file; a longer recording continues in the next file
+                let seg_duration = 60
+                    * mgr
                         .db
                         .get_setting("recording.segment_minutes", "15")
                         .parse::<u64>()
                         .unwrap_or(15)
                         .clamp(1, 120);
-                    mins * 60
-                });
 
                 let cam_dir = mgr.recordings_path.join(&camera.id);
                 let _ = fs::create_dir_all(&cam_dir);
@@ -218,25 +256,27 @@ impl RecordingManager {
                     .kill_on_drop(true)
                     .spawn();
 
-                let mut stopped_by_user = false;
+                let mut finished = false;
 
                 if let Ok(ref mut child) = child_res {
                     tokio::select! {
                         _ = child.wait() => {},
-                        _ = &mut stop_rx => {
-                            stopped_by_user = true;
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(b"q\n").await;
-                                let _ = stdin.flush().await;
-                                drop(stdin);
-                            }
-                            if tokio::time::timeout(Duration::from_secs(6), child.wait())
-                                .await
-                                .is_err()
-                            {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                            }
+                        _ = mgr.wait_for_end(&camera.id, session_id, &mut until_rx) => {
+                            finished = true;
+                        }
+                    }
+                    if finished {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(b"q\n").await;
+                            let _ = stdin.flush().await;
+                            drop(stdin);
+                        }
+                        if tokio::time::timeout(Duration::from_secs(6), child.wait())
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
                         }
                     }
                 } else {
@@ -245,7 +285,7 @@ impl RecordingManager {
                         "REC",
                         format!("Không thể khởi chạy FFmpeg ghi hình cho '{}'", camera.name),
                     );
-                    stopped_by_user = true;
+                    finished = true;
                 }
 
                 // Finalize segment metadata in SQLite
@@ -277,7 +317,7 @@ impl RecordingManager {
                     "recordingId": segment_rec_id
                 }));
 
-                if stopped_by_user || mode_str != "continuous" {
+                if finished {
                     break;
                 }
 
@@ -288,21 +328,50 @@ impl RecordingManager {
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {},
-                        _ = &mut stop_rx => { break; }
+                        _ = mgr.wait_for_end(&camera.id, session_id, &mut until_rx) => { break; }
                     }
                 }
             }
 
-            mgr.sessions.lock().unwrap().remove(&camera.id);
+            // A newer session of the same camera must survive
+            let mut guard = mgr.sessions.lock().unwrap();
+            if guard.get(&camera.id).is_some_and(|s| s.id == session_id) {
+                guard.remove(&camera.id);
+            }
         });
+    }
+
+    /// Returns once the session was stopped or ran out of time, however often it gets extended
+    async fn wait_for_end(
+        &self,
+        camera_id: &str,
+        session_id: Uuid,
+        until_rx: &mut watch::Receiver<RecordUntil>,
+    ) {
+        loop {
+            let until = *until_rx.borrow_and_update();
+            let time_up = async {
+                match until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                // Fails when the session was removed, i.e. stopped
+                changed = until_rx.changed() => if changed.is_err() {
+                    return;
+                },
+                _ = time_up => if self.end_if_expired(camera_id, session_id) {
+                    return;
+                },
+            }
+        }
     }
 
     pub fn stop_recording(&self, camera_id: &str) {
         let mut guard = self.sessions.lock().unwrap();
-        if let Some(mut session) = guard.remove(camera_id) {
-            if let Some(tx) = session.stop_tx.take() {
-                let _ = tx.send(());
-            }
+        // Dropping the session tells its worker to finish the file
+        if guard.remove(camera_id).is_some() {
             tracing::info!("[REC] Stopping recording for camera: {}", camera_id);
         }
     }
