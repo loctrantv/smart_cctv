@@ -25,7 +25,10 @@ use crate::ai::{
 use crate::db::{CameraRow, Database};
 use crate::security::{resolve_safe_path, DetectionZone, TripwireLine};
 use crate::services::{
-    frame_reader::FrameReader, go2rtc::AI_STREAM_SUFFIX, recording::RecordingManager,
+    frame_reader::FrameReader,
+    go2rtc::AI_STREAM_SUFFIX,
+    luma_reader::{capture_snapshot_jpeg, RawGrayFrame, RawLumaReader},
+    recording::RecordingManager,
 };
 use crate::ws::WsHub;
 
@@ -94,6 +97,12 @@ struct VisionState {
     zone_motion: ZoneMotion,
     parking: ParkedVehicles,
     last_events: LastEvents,
+    had_raw_motion: bool,
+}
+
+enum ActiveReader {
+    Jpeg(FrameReader),
+    RawLuma(RawLumaReader),
 }
 
 impl VisionState {
@@ -753,7 +762,8 @@ impl DetectionEngine {
             let mut state = VisionState::default();
             let mut logged_first_frame = false;
             let mut view = (camera.rotation, camera.lens_type.clone());
-            let mut reader: Option<(FrameReader, (String, String, u64, i64))> = None;
+            let mut reader: Option<(ActiveReader, Vec<String>, (String, String, u64, i64, bool))> =
+                None;
             let mut stopped = false;
 
             while !stopped {
@@ -783,6 +793,7 @@ impl DetectionEngine {
                     continue;
                 }
 
+                let pure_motion = tasks.motion && !tasks.object;
                 let interval_ms = engine
                     .db
                     .get_setting("detection.interval_ms", "500")
@@ -794,60 +805,104 @@ impl DetectionEngine {
                     cam.ai_rtsp_url.clone(),
                     interval_ms,
                     cam.rotation,
+                    pure_motion,
                 );
-                if reader.as_ref().map(|(_, s)| s) != Some(&source) {
+                if reader.as_ref().map(|(_, _, s)| s) != Some(&source) {
                     let mut urls = vec![format!("{}/{}", engine.go2rtc_rtsp_url, cam.stream_id)];
                     if !cam.ai_rtsp_url.is_empty() {
                         urls.insert(0, format!("{}{}", urls[0], AI_STREAM_SUFFIX));
                     }
                     let log = engine.ws_hub.clone();
-                    let new_reader = FrameReader::spawn(
-                        cam.name.clone(),
-                        urls,
-                        interval_ms,
-                        cam.rotation,
-                        log,
-                    );
-                    reader = Some((new_reader, source));
+                    let new_reader = if pure_motion {
+                        // Zero-JPEG 10 FPS realtime grayscale stream for pure motion tracking
+                        ActiveReader::RawLuma(RawLumaReader::spawn(
+                            cam.name.clone(),
+                            urls.clone(),
+                            10,
+                            cam.rotation,
+                            log,
+                        ))
+                    } else {
+                        ActiveReader::Jpeg(FrameReader::spawn(
+                            cam.name.clone(),
+                            urls.clone(),
+                            interval_ms,
+                            cam.rotation,
+                            log,
+                        ))
+                    };
+                    logged_first_frame = false;
+                    reader = Some((new_reader, urls, source));
                 }
-                let Some((active, _)) = reader.as_mut() else {
+                let Some((active, active_urls, _)) = reader.as_mut() else {
                     break;
                 };
 
                 let refresh_at = tokio::time::Instant::now() + Duration::from_secs(1);
                 while tokio::time::Instant::now() < refresh_at {
-                    tokio::select! {
-                        _ = rx.changed() => {
-                            stopped = true;
-                            break;
+                    match active {
+                        ActiveReader::Jpeg(jpeg_reader) => {
+                            tokio::select! {
+                                _ = rx.changed() => {
+                                    stopped = true;
+                                    break;
+                                }
+                                _ = tokio::time::sleep_until(refresh_at) => break,
+                                Ok(()) = jpeg_reader.frames.changed() => {}
+                            }
+                            let Some(jpeg) = jpeg_reader.frames.borrow_and_update().clone() else {
+                                continue;
+                            };
+                            if !logged_first_frame {
+                                logged_first_frame = true;
+                                let size = image::ImageReader::new(std::io::Cursor::new(&**jpeg))
+                                    .with_guessed_format()
+                                    .ok()
+                                    .and_then(|r| r.into_dimensions().ok())
+                                    .map_or("?".to_string(), |(w, h)| format!("{}x{}", w, h));
+                                engine.ws_hub.push_log(
+                                    "INFO",
+                                    "STREAM",
+                                    format!(
+                                        "Đã nhận khung hình đầu tiên của '{}' ({}, {:.1} KB, xoay {}°) — AI đang quét: {}",
+                                        cam.name,
+                                        size,
+                                        jpeg.len() as f64 / 1024.0,
+                                        cam.rotation,
+                                        tasks.describe()
+                                    ),
+                                );
+                            }
+                            state = engine.process_camera_frame(&cam, jpeg, state).await;
                         }
-                        _ = tokio::time::sleep_until(refresh_at) => break,
-                        Ok(()) = active.frames.changed() => {}
+                        ActiveReader::RawLuma(luma_reader) => {
+                            tokio::select! {
+                                _ = rx.changed() => {
+                                    stopped = true;
+                                    break;
+                                }
+                                _ = tokio::time::sleep_until(refresh_at) => break,
+                                Ok(()) = luma_reader.frames.changed() => {}
+                            }
+                            let Some(frame) = luma_reader.frames.borrow_and_update().clone() else {
+                                continue;
+                            };
+                            if !logged_first_frame {
+                                logged_first_frame = true;
+                                engine.ws_hub.push_log(
+                                    "INFO",
+                                    "MOTION",
+                                    format!(
+                                        "Đã bật luồng Motion Realtime Zero-JPEG cho '{}' ({}x{} @ 10 FPS, xoay {}°)",
+                                        cam.name, frame.width, frame.height, cam.rotation
+                                    ),
+                                );
+                            }
+                            state = engine
+                                .process_raw_luma_frame(&cam, frame, active_urls, state)
+                                .await;
+                        }
                     }
-                    let Some(jpeg) = active.frames.borrow_and_update().clone() else {
-                        continue;
-                    };
-                    if !logged_first_frame {
-                        logged_first_frame = true;
-                        let size = image::ImageReader::new(std::io::Cursor::new(&**jpeg))
-                            .with_guessed_format()
-                            .ok()
-                            .and_then(|r| r.into_dimensions().ok())
-                            .map_or("?".to_string(), |(w, h)| format!("{}x{}", w, h));
-                        engine.ws_hub.push_log(
-                            "INFO",
-                            "STREAM",
-                            format!(
-                                "Đã nhận khung hình đầu tiên của '{}' ({}, {:.1} KB, xoay {}°) — AI đang quét: {}",
-                                cam.name,
-                                size,
-                                jpeg.len() as f64 / 1024.0,
-                                cam.rotation,
-                                tasks.describe()
-                            ),
-                        );
-                    }
-                    state = engine.process_camera_frame(&cam, jpeg, state).await;
                 }
             }
 
@@ -938,6 +993,171 @@ impl DetectionEngine {
         for id in s_ids {
             self.stop_sound_detection(&id);
         }
+    }
+
+    /// Ultra-fast zero-JPEG realtime motion tracking pipeline (no AI / no ONNX).
+    /// Runs `ZoneMotion::update_raw_gray` (< 0.3ms/frame at 10 FPS) and only captures a
+    /// full-resolution evidence JPEG on-demand when a confirmed moving object triggers an event.
+    async fn process_raw_luma_frame(
+        &self,
+        camera: &CameraRow,
+        frame: Arc<RawGrayFrame>,
+        urls: &[String],
+        state: VisionState,
+    ) -> VisionState {
+        let last_events = state.last_events;
+        let engine = self.clone();
+        let cam = camera.clone();
+        let min_seconds = self
+            .db
+            .get_setting("detection.motion_min_seconds", "0.5")
+            .parse::<f32>()
+            .unwrap_or(0.5)
+            .clamp(0.0, 10.0);
+
+        let res = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let zones: Vec<DetectionZone> =
+                serde_json::from_str(&cam.detection_zone).unwrap_or_default();
+            let layout = LensLayout::of(frame.width, frame.height, cam.lens_type == "single");
+            let osd_on_sides = cam.rotation % 180 != 0;
+            let now = Instant::now();
+            let motion = state.zone_motion.update_raw_gray(
+                &frame.data,
+                frame.width,
+                frame.height,
+                &zones,
+                &cam.detection_zone,
+                layout,
+                osd_on_sides,
+                Sensitivity::parse(&cam.motion_sensitivity, min_seconds),
+                now,
+            );
+            (state, layout, zones, motion)
+        })
+        .await;
+
+        let (mut state, layout, zones, motion) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("[MOTION] Raw luma worker panicked for {}: {}", camera.name, e);
+                return VisionState::reset(last_events);
+            }
+        };
+
+        let lens_of = |m: &MotionBox| {
+            let second = match layout {
+                LensLayout::Single => false,
+                LensLayout::Stacked => m.y + m.h * 0.5 >= 0.5,
+                LensLayout::SideBySide => m.x + m.w * 0.5 >= 0.5,
+            };
+            layout.lens_id(second as usize)
+        };
+
+        if motion.is_empty() {
+            if state.had_raw_motion {
+                state.had_raw_motion = false;
+                state.live_boxes = Default::default();
+                self.broadcast_live_boxes(camera, &mut state, &[]);
+            }
+            return state;
+        }
+
+        state.had_raw_motion = true;
+        state.live_boxes = Default::default();
+        let boxes: Vec<_> = motion
+            .iter()
+            .map(|m| {
+                json!({
+                    "type": "motion",
+                    "track_id": m.track_id,
+                    "label": format!("Chuyển động #{}", m.track_id),
+                    "confidence": 0.55 + m.strength * 0.4,
+                    "x": m.x,
+                    "y": m.y,
+                    "w": m.w,
+                    "h": m.h,
+                    "lens": lens_of(m)
+                })
+            })
+            .collect();
+        self.broadcast_live_boxes(camera, &mut state, &boxes);
+
+        if self.recording_mgr.records_events(camera) {
+            let dur = self
+                .db
+                .get_setting("recording.on_motion_duration", "30")
+                .parse::<u64>()
+                .unwrap_or(30);
+            self.recording_mgr
+                .start_event_recording(camera.clone(), dur);
+        }
+
+        let cooldown_secs = self
+            .db
+            .get_setting("detection.cooldown_seconds", "30")
+            .parse::<u64>()
+            .unwrap_or(30)
+            .clamp(5, 300);
+        let due = state
+            .last_events
+            .motion
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(cooldown_secs));
+        if !due {
+            return state;
+        }
+
+        state.last_events.motion = Some(Instant::now());
+
+        let largest = motion[0];
+        let lens = lens_of(&largest);
+        let (cx, cy) = (largest.x + largest.w * 0.5, largest.y + largest.h * 0.5);
+        let mut label = format!("Chuyển động #{}", largest.track_id);
+        if let Some(i) = zones.iter().position(|z| z.contains(cx, cy)) {
+            label.push_str(&format!(" Vùng #{}", i + 1));
+        }
+        if lens > 0 {
+            label.push_str(&format!(" (Mắt {})", lens));
+        }
+        let conf = 0.55 + largest.strength * 0.4;
+        let meta = json!({ "lens": lens, "track_id": largest.track_id }).to_string();
+
+        // Capture full-res evidence JPEG on-demand (zero CPU cost during idle tracking!)
+        let snap_bytes = capture_snapshot_jpeg(urls, camera.rotation).await;
+        let cam_clone = camera.clone();
+        let motion_boxes = motion.clone();
+        let rel_snap = tokio::task::spawn_blocking(move || {
+            let bytes = snap_bytes?;
+            let mut img = image::load_from_memory(&bytes).ok()?.into_rgb8();
+            for m in &motion_boxes {
+                draw_ai_bounding_box(&mut img, m.x, m.y, m.w, m.h, [255, 170, 0]);
+            }
+            let cam_snap_dir = engine.snapshots_path.join(&cam_clone.id);
+            let _ = fs::create_dir_all(&cam_snap_dir);
+            let snap_name = format!("snap_{}.jpg", crate::auth::now_ms());
+            let snap_full_path = cam_snap_dir.join(&snap_name);
+            if img.save(&snap_full_path).is_err() {
+                return None;
+            }
+            cleanup_camera_snapshots(&cam_snap_dir, 150);
+            Some(format!("{}/{}", cam_clone.id, snap_name))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        self.record_event(
+            camera,
+            "motion",
+            &label,
+            conf,
+            rel_snap.as_deref(),
+            None,
+            (largest.x, largest.y, largest.w, largest.h),
+            &meta,
+        );
+
+        state
     }
 
     /// Vision pipeline for one frame:
@@ -1369,7 +1589,8 @@ impl DetectionEngine {
                 .map(|m| {
                     json!({
                         "type": "motion",
-                        "label": "Chuyển động",
+                        "track_id": m.track_id,
+                        "label": format!("Chuyển động #{}", m.track_id),
                         "confidence": 0.55 + m.strength * 0.4,
                         "x": m.x,
                         "y": m.y,

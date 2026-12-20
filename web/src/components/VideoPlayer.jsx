@@ -639,7 +639,7 @@ export default function VideoPlayer({
 
         return (
           <div
-            key={idx}
+            key={b.track_id ? `${b.type || 'motion'}-${b.track_id}` : idx}
             className={`vms-live-ai-box type-${b.type || 'person'}`}
             style={{
               left: `${pctX}%`,

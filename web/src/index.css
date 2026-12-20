@@ -5719,6 +5719,12 @@ textarea {
   padding: 12px 14px;
 }
 
+/* Smooth realtime tracking interpolation for 10 FPS Motion / AI boxes */
+.vms-live-ai-box {
+  transition: left 95ms linear, top 95ms linear, width 95ms linear, height 95ms linear;
+  will-change: left, top, width, height;
+}
+
 /* Pro Auto-Hide Video OSD & HUD Overlays (10s inactivity fade, instant reveal on hover/click/tap) */
 .vms-cell-osd-top,
 .vms-cell-actions,
