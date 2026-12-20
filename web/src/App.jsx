@@ -24,6 +24,7 @@ import {
   Camera,
   Video,
   Eye,
+  Smartphone,
 } from 'lucide-react';
 
 import Dashboard from './pages/Dashboard';
@@ -66,7 +67,54 @@ function AppInner() {
   const [hlsEnabled, setHlsEnabledState] = useState(
     localStorage.getItem('smart_cctv_hls_enabled') === '1'
   );
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [isStandalone, setIsStandalone] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia?.('(display-mode: standalone)').matches ||
+        window.navigator.standalone === true
+      : false
+  );
   const [clock, setClock] = useState(() => new Date());
+
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    const onInstalled = () => {
+      setInstallPrompt(null);
+      setIsStandalone(true);
+      showToast('Đã cài đặt Smart CCTV thành ứng dụng PWA!', 'success');
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, [showToast]);
+
+  const handleInstallPwa = async () => {
+    if (installPrompt) {
+      installPrompt.prompt();
+      try {
+        const res = await installPrompt.userChoice;
+        if (res?.outcome === 'accepted') {
+          setInstallPrompt(null);
+        }
+      } catch {}
+      return;
+    }
+    const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+    await confirmDialog({
+      title: 'CÀI ĐẶT ỨNG DỤNG SMART CCTV (PWA)',
+      message: isIos
+        ? 'Trên iPhone/Safari: Nhấn nút Chia sẻ (Share ⬆️) ở thanh dưới cùng → chọn "Thêm vào MH chính" (Add to Home Screen) → nhấn "Thêm".'
+        : 'Trên trình duyệt: Mở menu trình duyệt (⋮) → chọn "Cài đặt ứng dụng" hoặc "Thêm vào Màn hình chính" (Add to Home Screen).',
+      confirmText: 'Đã hiểu',
+      cancelText: 'Đóng',
+    });
+  };
 
   const setHlsEnabled = useCallback((enabled) => {
     const next = Boolean(enabled);
@@ -379,6 +427,27 @@ function AppInner() {
                 >
                   <Maximize size={16} />
                 </button>
+
+                {!isStandalone && (installPrompt || /iphone|ipad|ipod|android/i.test(navigator.userAgent)) && (
+                  <button
+                    type="button"
+                    onClick={handleInstallPwa}
+                    className="header-btn"
+                    title="Cài đặt ứng dụng Smart CCTV lên màn hình chính (PWA)"
+                    style={{
+                      width: 'auto',
+                      padding: '0 8px',
+                      gap: 4,
+                      fontSize: '0.72rem',
+                      fontWeight: 700,
+                      color: 'var(--accent)',
+                      borderColor: 'rgba(0, 212, 255, 0.35)',
+                    }}
+                  >
+                    <Smartphone size={14} />
+                    <span>Cài App</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
