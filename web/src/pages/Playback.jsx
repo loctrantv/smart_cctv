@@ -288,11 +288,21 @@ export default function Playback() {
     };
   }, [timelineDayBounds, visibleRange]);
 
-  // Generate 24h ruler ticks (major hour ticks & 15-min minor ticks)
+  // Generate 24h ruler ticks with smart label stepping so labels never collide on mobile (393px)
   const rulerTicks = useMemo(() => {
     const ticks = [];
-    const spanHours = (timelineBounds.duration / 3600000);
+    const spanHours = timelineBounds.duration / 3600000;
+    const isNarrow = typeof window !== 'undefined' && window.innerWidth <= 768;
     const stepMinutes = spanHours <= 3 ? 15 : spanHours <= 8 ? 30 : 60;
+    const labelEveryHours = isNarrow
+      ? spanHours > 14
+        ? 4
+        : spanHours > 6
+        ? 2
+        : 1
+      : spanHours > 16
+      ? 2
+      : 1;
     const stepMs = stepMinutes * 60 * 1000;
     const firstTick = Math.ceil(timelineBounds.start / stepMs) * stepMs;
 
@@ -300,14 +310,19 @@ export default function Playback() {
       const pct = ((ts - timelineBounds.start) / timelineBounds.duration) * 100;
       const d = new Date(ts);
       const mins = d.getMinutes();
+      const vnHour = (d.getUTCHours() + 7) % 24;
       const isMajor = mins === 0;
+      const showLabel =
+        isMajor &&
+        pct <= 94 &&
+        (spanHours <= 3 || vnHour % labelEveryHours === 0);
       const label = d.toLocaleTimeString('vi-VN', {
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
         timeZone: 'Asia/Ho_Chi_Minh',
       });
-      ticks.push({ pct, isMajor, label });
+      ticks.push({ pct, isMajor, showLabel, label });
     }
     return ticks;
   }, [timelineBounds]);
@@ -907,7 +922,7 @@ export default function Playback() {
   return (
     <div>
       {/* NVR Top Filter & Dual-Lens Mode Bar */}
-      <div className="vms-control-strip mb-3" style={{ borderRadius: 'var(--radius-md)' }}>
+      <div className="vms-control-strip vms-playback-strip mb-3" style={{ borderRadius: 'var(--radius-md)' }}>
         <div className="vms-strip-left">
           <TechSelect
             icon={Camera}
@@ -1255,7 +1270,7 @@ export default function Playback() {
               >
                 <Play size={36} style={{ color: 'var(--accent)', opacity: 0.7 }} />
                 <p style={{ fontSize: '13px', marginTop: '10px', textAlign: 'center' }}>
-                  Chọn một đoạn ghi trên thước Timeline 24h hoặc danh sách bên phải để phát lại
+                  Chọn một đoạn ghi trên thước Timeline 24h hoặc danh sách đoạn ghi để phát lại
                 </p>
               </div>
             )}
@@ -1272,7 +1287,11 @@ export default function Playback() {
                 </span>
                 <span className="text-sm font-bold text-mono" style={{ color: 'var(--accent)' }}>
                   {formatTimeLocal(new Date(timelineBounds.start).toISOString())} —{' '}
-                  {formatTimeLocal(new Date(timelineBounds.end).toISOString())}
+                  {formatTimeLocal(
+                    new Date(
+                      visibleRange[1] >= 0.999 ? timelineBounds.end - 1000 : timelineBounds.end
+                    ).toISOString()
+                  )}
                 </span>
               </div>
 
@@ -1370,7 +1389,7 @@ export default function Playback() {
                     className={`nvr-ruler-tick ${t.isMajor ? 'major' : 'minor'}`}
                     style={{ left: `${t.pct}%` }}
                   >
-                    {t.isMajor && <span className="nvr-ruler-tick-label">{t.label}</span>}
+                    {t.showLabel && <span className="nvr-ruler-tick-label">{t.label}</span>}
                   </div>
                 ))}
 
@@ -1398,9 +1417,9 @@ export default function Playback() {
                 )}
               </div>
 
-              <div className="flex items-center justify-between mt-2 text-xs text-muted">
+              <div className="flex items-center justify-between gap-2 mt-2 text-xs text-muted flex-wrap">
                 <div className="flex items-center gap-3">
-                  <span className="flex items-center gap-1">
+                  <span className="flex items-center gap-1.5" style={{ whiteSpace: 'nowrap' }}>
                     <span
                       style={{
                         width: 10,
@@ -1408,11 +1427,12 @@ export default function Playback() {
                         borderRadius: 2,
                         background: 'var(--accent)',
                         display: 'inline-block',
+                        flexShrink: 0,
                       }}
-                    />{' '}
-                    Ghi hình ({(timeline.recordings || []).length})
+                    />
+                    <span>Ghi hình ({(timeline.recordings || []).length})</span>
                   </span>
-                  <span className="flex items-center gap-1">
+                  <span className="flex items-center gap-1.5" style={{ whiteSpace: 'nowrap' }}>
                     <span
                       style={{
                         width: 10,
@@ -1420,12 +1440,13 @@ export default function Playback() {
                         borderRadius: 2,
                         background: 'var(--danger)',
                         display: 'inline-block',
+                        flexShrink: 0,
                       }}
-                    />{' '}
-                    Sự kiện AI ({(timeline.events || []).length})
+                    />
+                    <span>Sự kiện AI ({(timeline.events || []).length})</span>
                   </span>
                 </div>
-                <span className="text-mono">Kéo để tua nhanh</span>
+                <span className="text-mono" style={{ whiteSpace: 'nowrap' }}>Kéo để tua</span>
               </div>
             </div>
           </div>

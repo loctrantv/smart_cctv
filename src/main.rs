@@ -54,6 +54,7 @@ pub struct AppState {
 }
 
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let is_sw = req.uri().path() == "/sw.js";
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(
@@ -68,6 +69,21 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
         header::REFERRER_POLICY,
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/html"));
+    if is_sw {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+        );
+    } else if is_html && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+    }
     res
 }
 

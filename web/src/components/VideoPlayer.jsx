@@ -839,7 +839,12 @@ export default function VideoPlayer({
                 title="Kép Dọc (Xem cả 2 mắt trên/dưới 8:9)"
               >
                 <Rows size={13} />
-                {!compact && <span>2 Mắt Dọc</span>}
+                {!compact && (
+                  <>
+                    <span className="hud-lbl-full">2 Mắt Dọc</span>
+                    <span className="hud-lbl-short">Dọc</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"
@@ -848,7 +853,12 @@ export default function VideoPlayer({
                 title="Tách Ngang (Mắt trên bên trái, Mắt dưới bên phải - 2x16:9)"
               >
                 <Columns size={13} />
-                {!compact && <span>Tách Ngang</span>}
+                {!compact && (
+                  <>
+                    <span className="hud-lbl-full">Tách Ngang</span>
+                    <span className="hud-lbl-short">Ngang</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"
@@ -857,7 +867,8 @@ export default function VideoPlayer({
                 title="Chỉ xem Mắt 1 (Khung trên 16:9)"
               >
                 <ArrowUpSquare size={13} />
-                <span>Mắt 1</span>
+                <span className="hud-lbl-full">Mắt 1</span>
+                <span className="hud-lbl-short">M1</span>
               </button>
               <button
                 type="button"
@@ -866,7 +877,8 @@ export default function VideoPlayer({
                 title="Chỉ xem Mắt 2 (Khung dưới 16:9)"
               >
                 <ArrowDownSquare size={13} />
-                <span>Mắt 2</span>
+                <span className="hud-lbl-full">Mắt 2</span>
+                <span className="hud-lbl-short">M2</span>
               </button>
             </div>
           )}

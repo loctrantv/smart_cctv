@@ -179,7 +179,7 @@ export default function CameraView() {
   return (
     <div className="vms-workstation">
       {/* Top Workstation Toolbar */}
-      <div className="vms-control-strip">
+      <div className="vms-control-strip vms-camview-strip">
         <div className="vms-strip-left">
           <button
             type="button"
@@ -191,9 +191,13 @@ export default function CameraView() {
             <span>Matrix</span>
           </button>
 
-          <div className="vms-divider" />
+          <div className="vms-divider desktop-only-inline" />
 
-          <div className="flex items-center gap-2">
+          <div
+            className={`flex items-center gap-2 ${
+              allCameras.length > 1 ? 'desktop-only-inline' : ''
+            }`}
+          >
             <span className={`status-pulse-dot ${camera.enabled ? 'online' : 'offline'}`} />
             <strong className="text-sm">{camera.name}</strong>
             {camera.location && (
@@ -218,7 +222,7 @@ export default function CameraView() {
         {/* Dual-Lens View Selector & Action Buttons */}
         <div className="vms-strip-right">
           {!showZoneConfig && !isSingle && (
-            <div className="vms-btn-group">
+            <div className="vms-btn-group desktop-only-group">
               <button
                 type="button"
                 className={`vms-strip-btn ${lensMode === 'split' ? 'active' : ''}`}

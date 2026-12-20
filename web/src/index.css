@@ -6219,3 +6219,294 @@ textarea {
   padding: 2px 7px;
   border-radius: 5px;
 }
+
+
+/* ============================================================
+   IPHONE 16 (393x852) & STANDALONE PWA MOBILE POLISH
+   ============================================================ */
+
+.hud-lbl-short {
+  display: none;
+}
+
+.tech-field-label {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.vms-osd-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.minimap-container {
+  padding: 0 7px;
+  box-sizing: border-box;
+}
+
+.vms-zone-draw-surface {
+  touch-action: none;
+}
+
+/* Standalone iOS PWA Dynamic Island & Home Indicator Safe Areas */
+@media (display-mode: standalone) {
+  .top-header {
+    padding-top: env(safe-area-inset-top, 0px);
+    height: calc(var(--header-height) + env(safe-area-inset-top, 0px));
+  }
+}
+
+@media (max-width: 768px) {
+  .desktop-only-inline {
+    display: none !important;
+  }
+
+  /* Prevent iOS Safari automatic viewport zoom when focusing inputs */
+  .tech-input-control,
+  .tech-search-control,
+  .tech-number-input,
+  input[type='text'],
+  input[type='password'],
+  input[type='number'],
+  textarea {
+    font-size: 16px !important;
+  }
+
+  /* 1. Fix Bottom Tab Bar Badge Overlap (Sự kiện 99+) */
+  .mobile-tab-item {
+    position: relative;
+  }
+
+  .mobile-tab-badge {
+    top: 2px;
+    right: calc(50% - 24px);
+    min-width: 16px;
+    height: 15px;
+    padding: 0 4px;
+    font-size: 0.56rem;
+    line-height: 15px;
+    box-shadow: 0 0 0 2px var(--bg-secondary);
+  }
+
+  /* 2. Compact Player HUD Bar: all 4 lens buttons + media tools fit 359px without clipping */
+  .hud-lbl-full {
+    display: none;
+  }
+
+  .hud-lbl-short {
+    display: inline;
+  }
+
+  .vms-player-hud-bar {
+    gap: 4px;
+    padding: 0;
+  }
+
+  .vms-lens-switcher {
+    gap: 2px;
+  }
+
+  .vms-hud-btn {
+    height: 27px;
+    padding: 0 6px;
+    font-size: 0.68rem;
+    gap: 3px;
+  }
+
+  .vms-hud-icon-btn {
+    width: 27px;
+    height: 27px;
+  }
+
+  /* 3. Live Matrix Top Control Strip: 2 clean rows, 0 clipped or hidden buttons */
+  .vms-control-strip.vms-dashboard-strip {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: visible;
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .vms-dashboard-strip .vms-strip-left,
+  .vms-dashboard-strip .vms-strip-right {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .vms-dashboard-strip .vms-btn-group {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .vms-dashboard-strip .vms-btn-group .vms-strip-btn {
+    justify-content: center;
+    padding: 0 4px;
+    font-size: 0.68rem;
+    gap: 3px;
+  }
+
+  .vms-dashboard-strip .vms-btn-group .vms-strip-btn svg {
+    display: none;
+  }
+
+  /* 4. Camera Detail Workstation Toolbar: 2 clean rows (Nav+Select, then 4 Action Buttons) */
+  .vms-control-strip.vms-camview-strip {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: visible;
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .vms-camview-strip .vms-strip-left {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .vms-camview-strip .vms-strip-left .tech-select-root {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .vms-camview-strip .vms-strip-right {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .vms-camview-strip .vms-strip-right .btn {
+    width: 100%;
+    height: 36px;
+    justify-content: center;
+    font-size: 0.76rem;
+    padding: 0 8px;
+  }
+
+  /* 5. Playback Top Control Strip: 2 clean rows (Camera+Date, then 4 lens buttons) */
+  .vms-control-strip.vms-playback-strip {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: visible;
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .vms-playback-strip .vms-strip-left {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .vms-playback-strip .vms-strip-left .tech-select-root {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  .vms-playback-strip .vms-divider {
+    display: none;
+  }
+
+  .vms-playback-strip .vms-strip-right {
+    width: 100%;
+  }
+
+  .vms-playback-strip .vms-strip-right .vms-btn-group {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .vms-playback-strip .vms-strip-right .vms-strip-btn {
+    justify-content: center;
+    padding: 0 4px;
+    font-size: 0.67rem;
+  }
+
+  .vms-playback-strip .vms-strip-right .vms-strip-btn svg {
+    display: none;
+  }
+
+  /* 6. Events Filter Bar: All 7 controls visible in clean stacked rows (0 hidden scroll!) */
+  .vms-events-page .vms-control-strip {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: visible;
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .vms-events-page .vms-strip-left {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .vms-events-page .vms-strip-left .tech-search-shell {
+    grid-column: 1 / -1;
+    min-width: 0 !important;
+    width: 100%;
+  }
+
+  .vms-events-page .vms-strip-left .tech-select-root,
+  .vms-events-page .vms-strip-left .tech-datepicker-root {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .vms-events-page .vms-strip-right {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .vms-events-page .vms-divider {
+    display: none;
+  }
+
+  /* High-contrast checkbox badge over dark event thumbnails */
+  .vms-event-grid-thumb-wrap .tech-checkbox {
+    background: rgba(7, 10, 18, 0.8);
+    backdrop-filter: blur(4px);
+    padding: 4px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+
+  /* 7. Settings Mobile Polish: Tabs fade, Camera & ONNX cards wrap cleanly, Stacked Logs */
+  .tabs {
+    -webkit-mask-image: linear-gradient(to right, #000 90%, transparent 100%);
+    mask-image: linear-gradient(to right, #000 90%, transparent 100%);
+    padding-right: 22px;
+  }
+
+  .vms-cam-row-item .flex.items-center.gap-2,
+  .vms-model-card-row .flex.items-center.gap-2 {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .vms-model-card-row .text-mono {
+    white-space: nowrap;
+  }
+
+  .vms-log-line {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 4px 6px;
+    padding: 6px 4px;
+  }
+
+  .vms-log-line .log-msg {
+    flex: 1 0 100%;
+    min-width: 0;
+    margin-top: 2px;
+    line-height: 1.45;
+  }
+}

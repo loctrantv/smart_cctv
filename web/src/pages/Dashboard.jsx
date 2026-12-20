@@ -232,7 +232,7 @@ export default function Dashboard() {
   return (
     <div className="vms-matrix-workspace">
       {/* Compact VMS Operator Control Strip */}
-      <div className="vms-control-strip">
+      <div className="vms-control-strip vms-dashboard-strip">
         <div className="vms-strip-left">
           <button
             type="button"
