@@ -2601,7 +2601,7 @@ a {
   position: relative;
   flex-shrink: 0;
   width: min(100cqw, calc(100cqh * var(--vms-frame-ar, 1.7778)));
-  aspect-ratio: var(--vms-frame-ar, 1.7778);
+  height: min(100cqh, calc(100cqw / var(--vms-frame-ar, 1.7778)));
   overflow: hidden;
   container-type: size;
 }
@@ -5110,6 +5110,15 @@ a {
   .vms-matrix-cell .vms-player-root.lens-mode-top,
   .vms-matrix-cell .vms-player-root.lens-mode-bottom {
     aspect-ratio: 16 / 9;
+  }
+
+  .vms-matrix-cell .vms-player-root.lens-mode-single,
+  .vms-stage-frame.mode-single .vms-player-root {
+    width: 100%;
+    height: auto;
+    aspect-ratio: var(--vms-frame-ar, 1.7778);
+    max-height: 72dvh;
+    min-height: 210px;
   }
 
   .vms-matrix-cell .vms-player-root.lens-mode-split {
