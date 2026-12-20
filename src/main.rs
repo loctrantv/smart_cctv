@@ -223,6 +223,10 @@ async fn main() {
             get(routes::recordings::stream_recording_handler),
         )
         .route(
+            "/api/recordings/:id/thumb",
+            get(routes::recordings::recording_thumbnail_handler),
+        )
+        .route(
             "/api/recordings/:id",
             delete(routes::recordings::delete_recording_handler),
         )

@@ -83,6 +83,11 @@ export const getRecordingStreamUrl = (id) => {
   // `v` is new each time, so that reopening an unfinished recording shows its latest part
   return `${API_BASE}/recordings/${id}/stream?v=${Date.now()}${auth}`;
 };
+export const getRecordingThumbUrl = (id) => {
+  const token = localStorage.getItem('smart_cctv_token');
+  const query = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${API_BASE}/recordings/${id}/thumb${query}`;
+};
 
 // Events
 export const getEvents = (params) => api.get('/events', { params }).then((r) => r.data);

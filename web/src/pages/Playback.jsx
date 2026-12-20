@@ -3,6 +3,7 @@ import {
   getCameras,
   getTimeline,
   getRecordingStreamUrl,
+  getRecordingThumbUrl,
   deleteRecording,
   getMediaUrl,
 } from '../utils/api';
@@ -1472,9 +1473,9 @@ export default function Playback() {
                                 src={
                                   rec.thumbUrl
                                     ? getMediaUrl(`snapshots/${rec.thumbUrl}`)
-                                    : null
+                                    : getRecordingThumbUrl(rec.id)
                                 }
-                                alt="Event thumb"
+                                alt="Recording thumb"
                                 width={68}
                                 height={42}
                               />

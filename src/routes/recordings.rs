@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, SeekFrom};
 use std::path::Path as FsPath;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use rusqlite::{params, types::Value as SqlValue, OptionalExtension};
 use serde_json::json;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
 use crate::{
@@ -424,6 +426,120 @@ pub async fn stream_recording_handler(
     response
 }
 
+pub async fn recording_thumbnail_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let row_opt: Option<(String, i64)> = state.db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT r.file_path, c.rotation FROM recordings r JOIN cameras c ON r.camera_id = c.id WHERE r.id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0))),
+        )
+        .optional()
+        .unwrap_or(None)
+    });
+
+    let Some((rel_path, rotation)) = row_opt else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+
+    let Some(video_path) = resolve_safe_path(&state.config.recordings_path, &rel_path) else {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    };
+    if !video_path.exists() {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+
+    // Serve from disk cache if already extracted
+    let thumb_dir = state.config.snapshots_path.join("_rec_thumbs");
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let cache_path = thumb_dir.join(format!("{}.jpg", safe_id));
+
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        if bytes.len() > 256 {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "public, max-age=604800"),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+
+    // Extract a lightweight 320px JPEG thumbnail on-demand from the MP4 clip
+    let mut vf_parts = Vec::new();
+    match rotation {
+        90 => vf_parts.push("transpose=1"),
+        180 => vf_parts.push("hflip,vflip"),
+        270 => vf_parts.push("transpose=2"),
+        _ => {}
+    }
+    vf_parts.push("scale=320:-2:flags=fast_bilinear");
+    let vf = vf_parts.join(",");
+
+    let mut extracted: Option<Vec<u8>> = None;
+    for seek in ["1", "0"] {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error", "-noautorotate"])
+            .args(["-ss", seek, "-i"])
+            .arg(&video_path)
+            .args([
+                "-an",
+                "-frames:v",
+                "1",
+                "-vf",
+                &vf,
+                "-c:v",
+                "mjpeg",
+                "-strict",
+                "-1",
+                "-pix_fmt",
+                "yuvj420p",
+                "-q:v",
+                "6",
+                "-f",
+                "image2pipe",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+            if out.status.success() && out.stdout.len() > 256 {
+                extracted = Some(out.stdout);
+                break;
+            }
+        }
+    }
+
+    let Some(bytes) = extracted else {
+        return (StatusCode::NOT_FOUND, "Thumbnail unavailable").into_response();
+    };
+
+    if fs::create_dir_all(&thumb_dir).is_ok() {
+        let _ = tokio::fs::write(&cache_path, &bytes).await;
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=604800"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 pub async fn delete_recording_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -449,6 +565,18 @@ pub async fn delete_recording_handler(
     if let Some(full) = resolve_safe_path(&state.config.recordings_path, &rel_path) {
         let _ = fs::remove_file(full);
     }
+
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let _ = fs::remove_file(
+        state
+            .config
+            .snapshots_path
+            .join("_rec_thumbs")
+            .join(format!("{}.jpg", safe_id)),
+    );
 
     state.db.with_conn(|conn| {
         let _ = conn.execute("DELETE FROM recordings WHERE id = ?1", params![id]);
