@@ -1,7 +1,7 @@
 import React, { useState, createContext, useContext, useEffect, useCallback } from 'react';
 import { Routes, Route, NavLink, useLocation } from 'react-router-dom';
 import { useWebSocket } from './hooks/useWebSocket';
-import { logout as apiLogout, getCameras } from './utils/api';
+import { logout as apiLogout, getCameras, getSettings } from './utils/api';
 import { TechDialogProvider, useTechDialog } from './components/TechUI';
 import {
   LayoutGrid,
@@ -63,7 +63,16 @@ function AppInner() {
   );
   const [tvMode, setTvMode] = useState(false);
   const [theme, setTheme] = useState(localStorage.getItem('smart_cctv_theme') || 'dark');
+  const [hlsEnabled, setHlsEnabledState] = useState(
+    localStorage.getItem('smart_cctv_hls_enabled') === '1'
+  );
   const [clock, setClock] = useState(() => new Date());
+
+  const setHlsEnabled = useCallback((enabled) => {
+    const next = Boolean(enabled);
+    setHlsEnabledState(next);
+    localStorage.setItem('smart_cctv_hls_enabled', next ? '1' : '0');
+  }, []);
   const [globalStats, setGlobalStats] = useState({
     totalCameras: 0,
     recordingCount: 0,
@@ -104,6 +113,17 @@ function AppInner() {
       });
     } catch {}
   }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    getSettings()
+      .then((s) => {
+        if (s && s['stream.hls_enabled'] !== undefined) {
+          setHlsEnabled(s['stream.hls_enabled'] === '1');
+        }
+      })
+      .catch(() => {});
+  }, [token, setHlsEnabled]);
 
   useEffect(() => {
     refreshGlobalStats();
@@ -209,6 +229,8 @@ function AppInner() {
         refreshGlobalStats,
         tvMode,
         toggleTvMode,
+        hlsEnabled,
+        setHlsEnabled,
       }}
     >
       <div className={`app-layout ${tvMode ? 'tv-wall-mode' : ''}`}>

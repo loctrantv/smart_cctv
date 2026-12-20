@@ -72,7 +72,7 @@ export default function SettingsPage() {
   const [camSaving, setCamSaving] = useState(false);
 
   // Password change state
-  const { ws, user, onAuthUpdate, refreshGlobalStats } = useApp();
+  const { ws, user, onAuthUpdate, refreshGlobalStats, hlsEnabled, setHlsEnabled } = useApp();
   const [pwdForm, setPwdForm] = useState({
     newUsername: user?.username || 'admin',
     currentPassword: '',
@@ -337,7 +337,45 @@ export default function SettingsPage() {
 
       {/* ── General: Camera Channel Management with TechUI Inline Editing ── */}
       {activeTab === 'general' && (
-        <div className="card">
+        <div className="flex flex-col gap-3">
+          <div className="card">
+            <div className="card-header">
+              <span className="font-bold flex items-center gap-2">
+                <Activity size={16} style={{ color: 'var(--accent)' }} /> Giao Thức Phát Trực Tiếp (Live Stream)
+              </span>
+            </div>
+            <div className="card-body" style={{ padding: 14 }}>
+              <TechSwitch
+                checked={!hlsEnabled}
+                onChange={async (webrtcOnly) => {
+                  const nextHls = !webrtcOnly;
+                  setHlsEnabled(nextHls);
+                  setSettings((prev) => ({
+                    ...prev,
+                    'stream.hls_enabled': nextHls ? '1' : '0',
+                  }));
+                  try {
+                    await updateSettings({ 'stream.hls_enabled': nextHls ? '1' : '0' });
+                    showToast(
+                      webrtcOnly
+                        ? 'Đã tắt HLS — Chỉ sử dụng WebRTC cho toàn bộ luồng xem trực tiếp'
+                        : 'Đã bật luồng dự phòng HLS khi WebRTC gặp sự cố',
+                      'success'
+                    );
+                  } catch (err) {
+                    showToast(
+                      'Không thể lưu cấu hình luồng: ' + (err.response?.data?.error || err.message),
+                      'error'
+                    );
+                  }
+                }}
+                label="Chỉ dùng WebRTC (Tắt hoàn toàn HLS Stream)"
+                description="Khuyến nghị bật: Luồng xem trực tiếp chỉ chạy WebRTC độ trễ thấp và tự kết nối lại WebRTC nếu rớt mạng, không tự chuyển sang HLS."
+              />
+            </div>
+          </div>
+
+          <div className="card">
           <div className="card-header">
             <span className="font-bold flex items-center gap-2">
               <Camera size={16} style={{ color: 'var(--accent)' }} /> Danh Sách Kênh Camera (
@@ -458,6 +496,7 @@ export default function SettingsPage() {
               </div>
             )}
           </div>
+        </div>
         </div>
       )}
 

@@ -48,7 +48,7 @@ export default function VideoPlayer({
   onHudVisibilityChange,
   autoHideMs = 10000,
 }) {
-  const { ws } = useApp() || {};
+  const { ws, hlsEnabled = false } = useApp() || {};
   const videoRef = useRef(null);
   const secondaryVideoRef = useRef(null);
   const pcRef = useRef(null);
@@ -270,17 +270,23 @@ export default function VideoPlayer({
     if (displayRatio && onAspectRatioChange) onAspectRatioChange(displayRatio);
   }, [displayRatio, onAspectRatioChange]);
 
+  // If user disables HLS globally, immediately switch back to WebRTC
   useEffect(() => {
-    if (!webrtcStreamPath || !hlsStreamPath || !streamId) return;
+    if (!hlsEnabled && mode === 'hls') {
+      setMode('webrtc');
+    }
+  }, [hlsEnabled, mode]);
+
+  useEffect(() => {
+    if (!webrtcStreamPath || !streamId) return;
 
     let cancelled = false;
     firstFrameReceivedRef.current = false;
     let fallbackTimer = null;
     setConnected(false);
 
-    const switchToHlsFallback = (reason) => {
+    const handleWebRtcFailure = (reason) => {
       if (cancelled || firstFrameReceivedRef.current) return;
-      console.warn(`[VideoPlayer] Switching ${streamId} to HLS fallback (${reason})`);
       if (pcRef.current) {
         try {
           pcRef.current.close();
@@ -288,7 +294,14 @@ export default function VideoPlayer({
         pcRef.current = null;
       }
       setConnected(false);
-      setMode('hls');
+
+      if (hlsEnabled && hlsStreamPath) {
+        console.warn(`[VideoPlayer] Switching ${streamId} to HLS fallback (${reason})`);
+        setMode('hls');
+      } else {
+        console.warn(`[VideoPlayer] WebRTC failed for ${streamId} (${reason}), HLS disabled`);
+        setMode('error');
+      }
     };
 
     async function connectWebRTC() {
@@ -321,25 +334,25 @@ export default function VideoPlayer({
         pc.oniceconnectionstatechange = () => {
           const state = pc.iceConnectionState;
           if (state === 'failed' || state === 'disconnected' || state === 'closed') {
-            switchToHlsFallback(`ICE ${state}`);
+            handleWebRtcFailure(`ICE ${state}`);
           }
         };
 
         pc.onconnectionstatechange = () => {
           const state = pc.connectionState;
           if (state === 'failed' || state === 'disconnected') {
-            switchToHlsFallback(`PeerConnection ${state}`);
+            handleWebRtcFailure(`PeerConnection ${state}`);
           }
         };
 
-        // Watchdog: If WebRTC SDP handshake succeeds (200 OK) but UDP/TCP 8555 media or H.265 codec
-        // fails to decode any video frame within 6 seconds, automatically switch to HLS!
+        // Watchdog: If WebRTC SDP handshake succeeds (200 OK) but media fails to decode any frame,
+        // either fall back to HLS (if enabled) or show reconnect button (WebRTC-only mode).
         fallbackTimer = setTimeout(() => {
           const v = videoRef.current;
           if (!v || !v.videoWidth || v.readyState < 2) {
-            switchToHlsFallback('No decoded video frame within 6s (Codec H.265 or Port 8555 blocked)');
+            handleWebRtcFailure('No decoded video frame within timeout');
           }
-        }, 6000);
+        }, hlsEnabled ? 6000 : 10000);
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -384,7 +397,7 @@ export default function VideoPlayer({
           })
         );
       } catch (err) {
-        switchToHlsFallback(err.message);
+        handleWebRtcFailure(err.message);
       }
     }
 
@@ -454,7 +467,7 @@ export default function VideoPlayer({
     let hlsCleanup = null;
     if (mode === 'webrtc') {
       connectWebRTC();
-    } else if (mode === 'hls') {
+    } else if (mode === 'hls' && hlsEnabled && hlsStreamPath) {
       connectHLS().then((cleanup) => {
         hlsCleanup = cleanup;
       });
@@ -470,7 +483,7 @@ export default function VideoPlayer({
         pcRef.current = null;
       }
     };
-  }, [streamId, webrtcStreamPath, hlsStreamPath, mode, autoPlay, retryKey]);
+  }, [streamId, webrtcStreamPath, hlsStreamPath, mode, autoPlay, retryKey, hlsEnabled]);
 
   // Instant Frame Snapshot to PNG (respects active lens mode: full 8:9, top lens, or bottom lens)
   const handleSnapshot = (e) => {
@@ -682,11 +695,19 @@ export default function VideoPlayer({
             style={{ cursor: 'pointer' }}
             onClick={(e) => {
               e.stopPropagation();
-              setMode((prev) => (prev === 'webrtc' ? 'hls' : 'webrtc'));
+              if (hlsEnabled) {
+                setMode((prev) => (prev === 'webrtc' ? 'hls' : 'webrtc'));
+              } else {
+                handleRetry(e);
+              }
             }}
-            title="Nhấn để chuyển đổi giữa WebRTC và HLS"
+            title={
+              hlsEnabled
+                ? 'Nhấn để chuyển đổi giữa WebRTC và HLS'
+                : 'Chỉ dùng WebRTC — Nhấn để làm mới kết nối WebRTC'
+            }
           >
-            {mode.toUpperCase()} ⇄
+            {hlsEnabled ? `${mode.toUpperCase()} ⇄` : 'WEBRTC'}
           </button>
           {videoMeta.width > 0 && (
             <span className="vms-res-tag">
