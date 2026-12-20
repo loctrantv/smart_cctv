@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    ai::tasks::validate_ai_tasks,
+    ai::tasks::{validate_ai_tasks, validate_motion_hours},
     db::CameraRow,
     security::{
         mask_rtsp_url, validate_camera_view, validate_detection_zone, validate_rtsp_url,
@@ -41,6 +41,7 @@ fn format_camera_for_client(cam: &CameraRow, go2rtc: &Go2RtcClient) -> Value {
         "tripwire_config": cam.tripwire_config,
         "ai_tasks": cam.ai_tasks,
         "motion_sensitivity": cam.motion_sensitivity,
+        "motion_hours": cam.motion_hours,
         "event_recording": cam.event_recording,
         "lens_type": cam.lens_type,
         "rotation": cam.rotation,
@@ -300,6 +301,16 @@ pub async fn update_camera_handler(
             .into_response();
     }
 
+    let next_motion_hours = match body.get("motion_hours").and_then(|v| v.as_str()) {
+        None => None,
+        Some(raw) => match validate_motion_hours(raw) {
+            Ok(hours) => Some(hours),
+            Err(msg) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+            }
+        },
+    };
+
     let bool_to_i64 = |v: &Value| -> Option<i64> {
         if let Some(b) = v.as_bool() {
             Some(if b { 1 } else { 0 })
@@ -331,8 +342,9 @@ pub async fn update_camera_handler(
               ai_rtsp_url = ?13,
               motion_sensitivity = COALESCE(?14, motion_sensitivity),
               event_recording = COALESCE(?15, event_recording),
+              motion_hours = COALESCE(?16, motion_hours),
               updated_at = datetime('now')
-            WHERE id = ?16
+            WHERE id = ?17
             "#,
             params![
                 next_name,
@@ -350,6 +362,7 @@ pub async fn update_camera_handler(
                 next_ai_rtsp,
                 next_sensitivity,
                 next_event_recording,
+                next_motion_hours,
                 id
             ],
         );

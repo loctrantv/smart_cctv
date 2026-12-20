@@ -36,6 +36,7 @@ const aiConfigOf = (camera) => ({
   ai_tasks: camera?.ai_tasks || '',
   motion_sensitivity: camera?.motion_sensitivity || 'medium',
   event_recording: camera?.event_recording || '',
+  motion_hours: camera?.motion_hours || '',
 });
 
 export default function CameraView() {
@@ -91,6 +92,7 @@ export default function CameraView() {
     camera?.ai_tasks,
     camera?.motion_sensitivity,
     camera?.event_recording,
+    camera?.motion_hours,
   ]);
 
   const currentAiPayload = { ...serializeRegions(regionEditor.doc), ...aiConfig };

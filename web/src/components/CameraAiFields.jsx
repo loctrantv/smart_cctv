@@ -23,6 +23,8 @@ const RECORDING_OPTIONS = [
   { value: 'off', label: 'Không, chỉ chụp ảnh' },
 ];
 
+const DEFAULT_MOTION_HOURS = '18:00-06:00';
+
 /**
  * What the AI looks for on one camera. `value.ai_tasks` is a comma-separated list,
  * '' = follow the global settings.
@@ -31,6 +33,11 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
   const isGlobal = value.ai_tasks === '';
   const tasks = value.ai_tasks.split(',').filter((t) => t && t !== 'none');
   const setTasks = (list) => onChange({ ...value, ai_tasks: list.join(',') || 'none' });
+
+  const [motionFrom, motionTo] = value.motion_hours.split('-');
+  // A cleared time input reports '', which is no valid window
+  const setMotionHours = (from, to) =>
+    from && to && onChange({ ...value, motion_hours: `${from}-${to}` });
 
   const toggle = ({ id, needs }, on) => {
     if (on) {
@@ -86,6 +93,36 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
             options={SENSITIVITY_OPTIONS}
             style={{ width: '100%' }}
           />
+          <TechSwitch
+            checked={value.motion_hours !== ''}
+            onChange={(on) => onChange({ ...value, motion_hours: on ? DEFAULT_MOTION_HOURS : '' })}
+            label="Chỉ báo chuyển động trong khung giờ"
+            description="Tắt = cả ngày. Không ảnh hưởng nhận diện Người, Phương tiện, Động vật."
+          />
+          {value.motion_hours !== '' && (
+            <>
+              <div className="flex items-center gap-2">
+                <input
+                  type="time"
+                  className="form-input"
+                  aria-label="Giờ bắt đầu"
+                  value={motionFrom}
+                  onChange={(e) => setMotionHours(e.target.value, motionTo)}
+                />
+                <span className="text-xs">đến</span>
+                <input
+                  type="time"
+                  className="form-input"
+                  aria-label="Giờ kết thúc"
+                  value={motionTo}
+                  onChange={(e) => setMotionHours(motionFrom, e.target.value)}
+                />
+              </div>
+              <p className="text-xs text-muted">
+                Theo giờ của máy chủ{motionFrom > motionTo ? ', kết thúc vào hôm sau' : ''}.
+              </p>
+            </>
+          )}
         </>
       )}
       {tasks.includes('motion') && !hasZones && (

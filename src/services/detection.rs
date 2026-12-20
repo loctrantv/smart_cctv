@@ -762,6 +762,18 @@ impl DetectionEngine {
                     state = VisionState::reset(state.last_event);
                 }
 
+                // Nothing to look for now (e.g. outside the motion hours): do not decode the stream
+                let tasks = AiTasks::for_camera(&engine.db, &cam);
+                if !tasks.any_object() && !tasks.motion {
+                    reader = None;
+                    state = VisionState::reset(state.last_event);
+                    tokio::select! {
+                        _ = rx.changed() => stopped = true,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    continue;
+                }
+
                 let interval_ms = engine
                     .db
                     .get_setting("detection.interval_ms", "500")
@@ -797,13 +809,21 @@ impl DetectionEngine {
                     };
                     if !logged_first_frame {
                         logged_first_frame = true;
+                        let size = image::ImageReader::new(std::io::Cursor::new(&**jpeg))
+                            .with_guessed_format()
+                            .ok()
+                            .and_then(|r| r.into_dimensions().ok())
+                            .map_or("?".to_string(), |(w, h)| format!("{}x{}", w, h));
                         engine.ws_hub.push_log(
                             "INFO",
                             "STREAM",
                             format!(
-                                "Đã nhận khung hình đầu tiên của '{}' ({:.1} KB) — AI đang quét",
+                                "Đã nhận khung hình đầu tiên của '{}' ({}, {:.1} KB, xoay {}°) — AI đang quét: {}",
                                 cam.name,
-                                jpeg.len() as f64 / 1024.0
+                                size,
+                                jpeg.len() as f64 / 1024.0,
+                                cam.rotation,
+                                tasks.describe()
                             ),
                         );
                     }

@@ -80,6 +80,9 @@ async fn read_until_exit(
     if interval_ms >= KEYFRAME_ONLY_FROM_MS {
         cmd.args(["-skip_frame", "nokey"]);
     }
+    // Some cameras flag their stream as rotated. Browsers ignore that flag, so the AI must too:
+    // FFmpeg would otherwise turn the picture before the camera's configured rotation is applied.
+    cmd.arg("-noautorotate");
     cmd.args(["-rtsp_transport", "tcp", "-i", url, "-an", "-vf"])
         .arg(format!("fps=1000/{}", interval_ms))
         .args([
