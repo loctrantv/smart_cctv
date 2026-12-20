@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::ai::{
     alpr::AlprEngine, audio_ai::classify_audio_signature, face::FaceEngine,
-    model_manager::ModelManager, motion_gate::MotionGate, tasks::AiTasks,
+    model_manager::ModelManager, motion_gate::MotionGate, parking::ParkedVehicles, tasks::AiTasks,
     tracker::MultiCameraTracker, yolo::{LensLayout, YoloDetector},
     zone_motion::{MotionBox, Sensitivity, ZoneMotion},
 };
@@ -92,6 +92,7 @@ struct VisionState {
     last_broadcast: Option<Instant>,
     last_identify: Option<Instant>,
     zone_motion: ZoneMotion,
+    parking: ParkedVehicles,
     last_events: LastEvents,
 }
 
@@ -1173,6 +1174,9 @@ impl DetectionEngine {
                 .map_or(true, |t| t.elapsed() >= IDENTIFY_EVERY);
             let mut identified = false;
 
+            let lens_ids: Vec<u8> = plan.lenses.iter().map(|&l| plan.layout.lens_id(l)).collect();
+            state.parking.update(&detections, &lens_ids, Instant::now());
+
             // Evaluate ByteTrack Tripwire Line Crossing & Zone Intrusion / Loitering
             if tripwire_enabled && (!tripwires.is_empty() || !zones.is_empty()) {
                 let rule_alerts = self.tracker.update_and_evaluate(
@@ -1182,6 +1186,18 @@ impl DetectionEngine {
                     &tripwires,
                 );
                 for rule in rule_alerts {
+                    // Of a parked vehicle only the first loitering alert is news
+                    let parked = detections.iter().find(|d| {
+                        (d.x, d.y, d.w, d.h) == (rule.bbox_x, rule.bbox_y, rule.bbox_w, rule.bbox_h)
+                            && state.parking.is_parked(d)
+                    });
+                    if let Some(vehicle) = parked {
+                        if rule.event_type != "intrusion"
+                            || !state.parking.report_loitering(vehicle)
+                        {
+                            continue;
+                        }
+                    }
                     triggered_events.push((
                         rule.event_type,
                         rule.label,
@@ -1203,6 +1219,8 @@ impl DetectionEngine {
             let face_threshold = self.face_engine.recommended_threshold();
 
             for det in &detections {
+                // Still shown on the live video, but no event and no reason to keep recording
+                let parked = state.parking.is_parked(det);
                 let foot_in = is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.85, &zones);
                 let center_in =
                     is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.5, &zones);
@@ -1283,14 +1301,16 @@ impl DetectionEngine {
                             "h": plate.h,
                             "lens": det.lens
                         }));
-                        triggered_events.push((
-                            "plate".to_string(),
-                            plate.plate_number.clone(),
-                            plate.confidence as f64,
-                            None,
-                            (plate.x, plate.y, plate.w, plate.h),
-                            json!({ "vehicle_type": det.label, "lens": det.lens }).to_string(),
-                        ));
+                        if !parked {
+                            triggered_events.push((
+                                "plate".to_string(),
+                                plate.plate_number.clone(),
+                                plate.confidence as f64,
+                                None,
+                                (plate.x, plate.y, plate.w, plate.h),
+                                json!({ "vehicle_type": det.label, "lens": det.lens }).to_string(),
+                            ));
+                        }
                     }
                 }
 
@@ -1305,7 +1325,7 @@ impl DetectionEngine {
                     "lens": det.lens
                 }));
 
-                if box_type != "face" {
+                if box_type != "face" && !parked {
                     let lens_label = if det.lens == 1 {
                         format!("{} (Mắt 1)", det.label)
                     } else if det.lens == 2 {
@@ -1385,17 +1405,7 @@ impl DetectionEngine {
             return None;
         }
 
-        // A parked vehicle is no reason to record day and night: vehicles count only with motion
-        let recently_moved = state
-            .last_motion
-            .iter()
-            .flatten()
-            .any(|t| t.elapsed() < MOTION_HOLD);
-        let worth_recording = recently_moved
-            || triggered_events
-                .iter()
-                .any(|e| e.0 != "vehicle" && e.0 != "plate");
-        let rec_duration = if worth_recording && self.recording_mgr.records_events(camera) {
+        let rec_duration = if self.recording_mgr.records_events(camera) {
             Some(
                 self.db
                     .get_setting("recording.on_motion_duration", "30")

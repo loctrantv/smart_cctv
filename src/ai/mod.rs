@@ -3,6 +3,7 @@ pub mod audio_ai;
 pub mod face;
 pub mod model_manager;
 pub mod motion_gate;
+pub mod parking;
 pub mod tasks;
 pub mod tracker;
 pub mod yolo;
