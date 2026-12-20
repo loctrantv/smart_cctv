@@ -7,6 +7,7 @@ import {
   getMediaUrl,
 } from '../utils/api';
 import { captureRotatedFrame, getDisplayRatio, isSingleLens } from '../utils/cameraView';
+import { useLensModes } from '../hooks/useLensModes';
 import { format } from 'date-fns';
 import { TechSelect, TechDatePicker, TechSlider, useTechDialog } from '../components/TechUI';
 import {
@@ -139,12 +140,13 @@ export default function Playback() {
   const [visibleCount, setVisibleCount] = useState(30); // Incremental list rendering
 
   // Dual-Lens Playback View Mode ('split' | 'stacked' | 'top' | 'bottom')
-  const [selectedLensMode, setLensMode] = useState('split');
+  const { lensModeOf, setLensModeOf } = useLensModes();
   // Keep the layout of the clip on screen even after another channel is picked in the dropdown
   const viewCamera = cameras.find((c) => c.id === playingCameraId) || selectedCamera;
   const isSingle = isSingleLens(viewCamera);
   const rotation = viewCamera?.rotation || 0;
-  const lensMode = isSingle ? 'single' : selectedLensMode;
+  const lensMode = isSingle ? 'single' : lensModeOf(viewCamera?.id);
+  const setLensMode = (mode) => viewCamera && setLensModeOf(viewCamera.id, mode);
   const [hoverTimeLabel, setHoverTimeLabel] = useState(null);
   const [hoverPct, setHoverPct] = useState(0);
 

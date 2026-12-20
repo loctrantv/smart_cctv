@@ -9,6 +9,8 @@ import {
   getEvents,
   getMediaUrl,
 } from '../utils/api';
+import { isSingleLens } from '../utils/cameraView';
+import { useLensModes } from '../hooks/useLensModes';
 import { useApp } from '../App';
 import {
   Camera,
@@ -42,7 +44,7 @@ import { TechInput, useTechDialog } from '../components/TechUI';
 
 /**
  * Layouts specifically engineered for Dual-Lens (8:9 stacked 2x16:9) CCTV cameras:
- * - '1-split' : 1 Camera in Side-by-Side mode (Left: Top Lens 16:9, Right: Bottom Lens 16:9)
+ * - '1-split' : 1 Camera
  * - '2-col'   : 2 Cameras side-by-side in 2 vertical 8:9 columns (= 4 x 16:9 views fitting a 16:9 monitor!)
  * - '3-col'   : 3 Cameras side-by-side in 3 vertical 8:9 columns (= 6 x 16:9 views)
  * - '4-col'   : 4 Cameras side-by-side in 4 vertical 8:9 columns (= 8 x 16:9 views)
@@ -50,12 +52,12 @@ import { TechInput, useTechDialog } from '../components/TechUI';
  * - '3x3'     : Standard 3x3 matrix (9 cameras)
  */
 const MATRIX_LAYOUTS = [
-  { id: '1-split', label: '1 Kênh (Tách 2 Mắt)', capacity: 1, defaultLens: 'split' },
-  { id: '2-col', label: '2 Cột (4 Khung 16:9)', capacity: 2, defaultLens: 'stacked' },
-  { id: '3-col', label: '3 Cột (6 Khung 16:9)', capacity: 3, defaultLens: 'stacked' },
-  { id: '4-col', label: '4 Cột (8 Khung 16:9)', capacity: 4, defaultLens: 'stacked' },
-  { id: '2x2', label: 'Lưới 2×2 (4 Kênh)', capacity: 4, defaultLens: 'split' },
-  { id: '3x3', label: 'Lưới 3×3 (9 Kênh)', capacity: 9, defaultLens: 'stacked' },
+  { id: '1-split', label: '1 Kênh', capacity: 1 },
+  { id: '2-col', label: '2 Cột (4 Khung 16:9)', capacity: 2 },
+  { id: '3-col', label: '3 Cột (6 Khung 16:9)', capacity: 3 },
+  { id: '4-col', label: '4 Cột (8 Khung 16:9)', capacity: 4 },
+  { id: '2x2', label: 'Lưới 2×2 (4 Kênh)', capacity: 4 },
+  { id: '3x3', label: 'Lưới 3×3 (9 Kênh)', capacity: 9 },
 ];
 
 export default function Dashboard() {
@@ -64,8 +66,7 @@ export default function Dashboard() {
   const [initialLayoutSet, setInitialLayoutSet] = useState(false);
   const [page, setPage] = useState(0);
   const [autoTour, setAutoTour] = useState(false);
-  const [globalLensMode, setGlobalLensMode] = useState('auto'); // 'auto' | 'stacked' | 'split' | 'top' | 'bottom'
-  const [cellLensModes, setCellLensModes] = useState({});
+  const { lensModeOf, setLensModeOf } = useLensModes();
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEventDrawer, setShowEventDrawer] = useState(false);
   const [recentEvents, setRecentEvents] = useState([]);
@@ -176,16 +177,17 @@ export default function Dashboard() {
     if (onlyCameraId) localStorage.setItem('smart_cctv_last_camera_id', String(onlyCameraId));
   }, [onlyCameraId]);
 
-  const getEffectiveLensMode = (cameraId) => {
-    if (cellLensModes[cameraId]) return cellLensModes[cameraId];
-    if (globalLensMode !== 'auto') return globalLensMode;
-    return currentLayout.defaultLens;
-  };
+  // Highlighted only when all dual-lens cameras on screen are shown the same way
+  const visibleModes = new Set(
+    visibleCameras.filter((cam) => !isSingleLens(cam)).map((cam) => lensModeOf(cam.id))
+  );
+  const commonLensMode = visibleModes.size === 1 ? [...visibleModes][0] : null;
 
-  const handleGlobalLensChange = (mode) => {
-    setGlobalLensMode(mode);
-    setCellLensModes({}); // Reset per-cell overrides so all cameras follow the new global choice
-  };
+  const handleGlobalLensChange = (mode) =>
+    setLensModeOf(
+      cameras.map((cam) => cam.id),
+      mode
+    );
 
   const handleToggleRecord = async (e, camera) => {
     e.stopPropagation();
@@ -273,15 +275,7 @@ export default function Dashboard() {
           <div className="vms-btn-group" title="Chế độ hiển thị đồng loạt cho Camera 2 mắt">
             <button
               type="button"
-              className={`vms-strip-btn ${globalLensMode === 'auto' ? 'active' : ''}`}
-              onClick={() => handleGlobalLensChange('auto')}
-              title="Tự động theo bố cục lưới"
-            >
-              Auto
-            </button>
-            <button
-              type="button"
-              className={`vms-strip-btn ${globalLensMode === 'stacked' ? 'active' : ''}`}
+              className={`vms-strip-btn ${commonLensMode === 'stacked' ? 'active' : ''}`}
               onClick={() => handleGlobalLensChange('stacked')}
               title="Hiển thị tất cả camera dạng Kép Dọc (8:9)"
             >
@@ -289,7 +283,7 @@ export default function Dashboard() {
             </button>
             <button
               type="button"
-              className={`vms-strip-btn ${globalLensMode === 'split' ? 'active' : ''}`}
+              className={`vms-strip-btn ${commonLensMode === 'split' ? 'active' : ''}`}
               onClick={() => handleGlobalLensChange('split')}
               title="Tách ngang Mắt Trên (Trái) & Mắt Dưới (Phải)"
             >
@@ -297,7 +291,7 @@ export default function Dashboard() {
             </button>
             <button
               type="button"
-              className={`vms-strip-btn ${globalLensMode === 'top' ? 'active' : ''}`}
+              className={`vms-strip-btn ${commonLensMode === 'top' ? 'active' : ''}`}
               onClick={() => handleGlobalLensChange('top')}
               title="Chỉ xem Mắt 1 (Trên) cho tất cả camera"
             >
@@ -305,7 +299,7 @@ export default function Dashboard() {
             </button>
             <button
               type="button"
-              className={`vms-strip-btn ${globalLensMode === 'bottom' ? 'active' : ''}`}
+              className={`vms-strip-btn ${commonLensMode === 'bottom' ? 'active' : ''}`}
               onClick={() => handleGlobalLensChange('bottom')}
               title="Chỉ xem Mắt 2 (Dưới) cho tất cả camera"
             >
@@ -387,7 +381,6 @@ export default function Dashboard() {
             <div className={`vms-matrix-grid layout-${layoutId}`}>
               {visibleCameras.map((camera, idx) => {
                 const isAlerting = Boolean(alertMap[camera.id]);
-                const effectiveLens = getEffectiveLensMode(camera.id);
                 const isHudVisible = cellHudVisible[camera.id] !== false || isAlerting;
 
                 return (
@@ -483,10 +476,8 @@ export default function Dashboard() {
                       autoPlay
                       muted
                       compact={currentLayout.capacity >= 4}
-                      lensMode={effectiveLens}
-                      onLensModeChange={(nextMode) =>
-                        setCellLensModes((prev) => ({ ...prev, [camera.id]: nextMode }))
-                      }
+                      lensMode={lensModeOf(camera.id)}
+                      onLensModeChange={(nextMode) => setLensModeOf(camera.id, nextMode)}
                       onHudVisibilityChange={(vis) =>
                         setCellHudVisible((prev) =>
                           prev[camera.id] === vis ? prev : { ...prev, [camera.id]: vis }

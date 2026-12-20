@@ -10,6 +10,7 @@ import {
   getMediaUrl,
 } from '../utils/api';
 import { describeCameraView, isSingleLens } from '../utils/cameraView';
+import { useLensModes } from '../hooks/useLensModes';
 import { boundsOf, parseRegions, rectPoints, serializeRegions } from '../utils/regions';
 import VideoPlayer from '../components/VideoPlayer';
 import { ImageZoomModal } from './Events';
@@ -50,7 +51,9 @@ export default function CameraView() {
   const [zoomEvent, setZoomEvent] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  const [lensMode, setLensMode] = useState('split');
+  const { lensModeOf, setLensModeOf } = useLensModes();
+  const lensMode = lensModeOf(id);
+  const setLensMode = (mode) => setLensModeOf(id, mode);
   const [showZoneConfig, setShowZoneConfig] = useState(false);
   const regionEditor = useRegionEditor();
   const [aiConfig, setAiConfig] = useState(aiConfigOf(null));
