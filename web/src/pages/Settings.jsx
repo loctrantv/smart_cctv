@@ -314,6 +314,11 @@ export default function SettingsPage() {
   const usedStorageBytes = sysInfo?.app?.totalStorageUsed || 0;
   const usedQuotaPct = Math.min(100, Math.round((usedStorageBytes / maxQuotaBytes) * 100));
 
+  // The three share one model and one switch; older installs may have only some of them on
+  const objectsEnabled = ['person', 'vehicle', 'animal'].some(
+    (t) => settings[`detection.${t}_enabled`] !== '0'
+  );
+
   return (
     <div className="vms-settings-shell">
       <div className="tabs">
@@ -634,40 +639,40 @@ export default function SettingsPage() {
 
               <div className="flex flex-col gap-2 mt-3 mb-3">
                 <TechSwitch
-                  checked={settings['detection.person_enabled'] !== '0'}
+                  checked={objectsEnabled}
                   onChange={(on) =>
                     setSettings({
                       ...settings,
                       'detection.person_enabled': on ? '1' : '0',
-                    })
-                  }
-                  label="AI Nhận diện Con người & Khuôn mặt (Person / ArcFace)"
-                  description="Tự động đóng khung Cyan cho Người và khớp khuôn mặt trong Thư viện Khuôn mặt trên cả 2 mắt camera."
-                />
-
-                <TechSwitch
-                  checked={settings['detection.animal_enabled'] !== '0'}
-                  onChange={(on) =>
-                    setSettings({
-                      ...settings,
+                      'detection.vehicle_enabled': on ? '1' : '0',
                       'detection.animal_enabled': on ? '1' : '0',
                     })
                   }
-                  label="AI Nhận diện Thú cưng & Động vật (Chó / Mèo)"
-                  description="Tự động đóng khung Xanh Neon khi phát hiện chó, mèo di chuyển trong vùng quan sát."
+                  label="AI Nhận diện Người, Phương tiện & Động vật"
+                  description="Cùng một model YOLO: khung Cyan cho người, Vàng Amber cho xe, Xanh Neon cho chó, mèo."
                 />
 
-                <TechSwitch
-                  checked={settings['detection.vehicle_enabled'] !== '0'}
-                  onChange={(on) =>
-                    setSettings({
-                      ...settings,
-                      'detection.vehicle_enabled': on ? '1' : '0',
-                    })
-                  }
-                  label="AI Nhận diện Phương tiện & Biển số xe (Xe máy / Ô tô / ALPR)"
-                  description="Tự động đóng khung Vàng Amber cho xe máy, ô tô, xe đạp và trích xuất biển số."
-                />
+                {objectsEnabled && (
+                  <>
+                    <TechSwitch
+                      checked={settings['detection.face_enabled'] !== '0'}
+                      onChange={(on) =>
+                        setSettings({ ...settings, 'detection.face_enabled': on ? '1' : '0' })
+                      }
+                      label="Nhận diện Khuôn mặt (ArcFace)"
+                      description="Model riêng, tốn thêm CPU. Khớp người với Thư viện Khuôn mặt."
+                    />
+
+                    <TechSwitch
+                      checked={settings['detection.plate_enabled'] !== '0'}
+                      onChange={(on) =>
+                        setSettings({ ...settings, 'detection.plate_enabled': on ? '1' : '0' })
+                      }
+                      label="Nhận diện Biển số xe (ALPR)"
+                      description="Model riêng, tốn thêm CPU. Đọc biển số của xe đã nhận ra."
+                    />
+                  </>
+                )}
 
                 <TechSwitch
                   checked={settings['detection.motion_enabled'] === '1'}

@@ -24,13 +24,28 @@ pub struct FrameReader {
 
 impl FrameReader {
     /// `urls` are tried in turn: the next one is used whenever the current one yields no frame.
-    pub fn spawn(camera_name: String, urls: Vec<String>, interval_ms: u64, log: WsHub) -> Self {
+    /// The last one is the main stream, whose orientation and proportions the frames of the others
+    /// are given, so that `rotation`, zones and boxes fit all of them.
+    pub fn spawn(
+        camera_name: String,
+        urls: Vec<String>,
+        interval_ms: u64,
+        rotation: i64,
+        log: WsHub,
+    ) -> Self {
         let (tx, frames) = watch::channel(None);
         let task = tokio::spawn(async move {
             let mut source = 0usize;
             let mut backoff = 3u64;
+            let mut main_ratio = None;
             loop {
-                let (got_frames, reason) = read_until_exit(&urls[source], interval_ms, &tx).await;
+                let is_main = source + 1 == urls.len();
+                if !is_main && main_ratio.is_none() {
+                    main_ratio = probe_ratio(&urls[urls.len() - 1]).await;
+                }
+                let ratio = if is_main { None } else { main_ratio };
+                let (got_frames, reason) =
+                    read_until_exit(&urls[source], interval_ms, ratio, rotation, &tx).await;
                 if tx.is_closed() {
                     return;
                 }
@@ -69,10 +84,60 @@ impl Drop for FrameReader {
     }
 }
 
+/// Width / height of a stream as displayed
+async fn probe_ratio(url: &str) -> Option<f64> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-rtsp_transport", "tcp", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=width,height,sample_aspect_ratio"])
+        .args(["-of", "csv=p=0", url])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+    parse_ratio(&String::from_utf8_lossy(&output.ok()?.ok()?.stdout))
+}
+
+/// Parses "width,height,sar", where sar is like "4:3", or "N/A" when unknown
+fn parse_ratio(csv: &str) -> Option<f64> {
+    let mut fields = csv.lines().next()?.trim().split(',');
+    let width: f64 = fields.next()?.parse().ok()?;
+    let height: f64 = fields.next()?.parse().ok()?;
+    let sar = fields
+        .next()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    (width > 0.0 && height > 0.0).then(|| width * sar / height)
+}
+
+/// Gives a sub-stream (`main_ratio` known) the orientation and proportions of the raw main stream,
+/// and any other stream the proportions it declares itself. `rotation` is the camera's setting.
+fn match_main_filter(main_ratio: Option<f64>, rotation: i64) -> String {
+    let r = main_ratio.map_or("dar".to_string(), |r| format!("{:.5}", r));
+    // Differences up to 3% are rounding; beyond 2.2 it is another view rather than a squeezed one
+    let scale = format!(
+        "scale=w='if(between({r}/a,1.03,2.2),trunc(ih*{r}/2)*2,iw)':h='if(between(a/({r}),1.03,2.2),trunc(iw/({r})/2)*2,ih)',setsar=1"
+    );
+    // A camera may rotate its sub-stream itself. Undo that, as the configured rotation follows:
+    // otherwise the AI sees people lying on their side, which it hardly recognises.
+    let direction = match rotation {
+        90 => "cclock",
+        270 => "clock",
+        _ => return scale,
+    };
+    match main_ratio {
+        Some(r) if r > 1.0 => format!("transpose={direction}:passthrough=landscape,{scale}"),
+        Some(_) => format!("transpose={direction}:passthrough=portrait,{scale}"),
+        None => scale,
+    }
+}
+
 /// Returns whether at least one frame was received, and why the stream ended.
 async fn read_until_exit(
     url: &str,
     interval_ms: u64,
+    main_ratio: Option<f64>,
+    rotation: i64,
     tx: &watch::Sender<Frame>,
 ) -> (bool, String) {
     let mut cmd = Command::new("ffmpeg");
@@ -84,7 +149,7 @@ async fn read_until_exit(
     // FFmpeg would otherwise turn the picture before the camera's configured rotation is applied.
     cmd.arg("-noautorotate");
     cmd.args(["-rtsp_transport", "tcp", "-i", url, "-an", "-vf"])
-        .arg(format!("fps=1000/{}", interval_ms))
+        .arg(format!("fps=1000/{},{}", interval_ms, match_main_filter(main_ratio, rotation)))
         .args([
             "-c:v",
             "mjpeg",
@@ -191,6 +256,16 @@ impl JpegSplitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_displayed_ratio() {
+        assert_eq!(parse_ratio("1920,1080,1:1\n"), Some(1920.0 / 1080.0));
+        assert_eq!(parse_ratio("1920,1080,N/A\n"), Some(1920.0 / 1080.0));
+        assert_eq!(parse_ratio("960,1080,2:1"), Some(1920.0 / 1080.0));
+        assert_eq!(parse_ratio("960,1080,0:1"), Some(960.0 / 1080.0));
+        assert_eq!(parse_ratio("0,0,N/A"), None);
+        assert_eq!(parse_ratio(""), None);
+    }
 
     #[test]
     fn splits_frames_across_arbitrary_chunks() {

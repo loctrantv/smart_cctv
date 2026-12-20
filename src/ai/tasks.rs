@@ -3,19 +3,19 @@ use chrono::{Local, Timelike};
 use crate::db::{CameraRow, Database};
 
 const ALL: [&str; 6] = ["person", "face", "vehicle", "plate", "animal", "motion"];
+const OBJECTS: [&str; 3] = ["person", "vehicle", "animal"];
 /// Column default from before per-camera tasks existed; it never had any effect
 pub const LEGACY_DEFAULT: &str = "motion,person,face,plate,sound";
 
 /// What to look for on one camera
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AiTasks {
-    pub person: bool,
-    /// Needs `person`
+    /// People, vehicles and animals: one YOLO model finds them all, so they go together
+    pub object: bool,
+    /// Extra model, needs `object`
     pub face: bool,
-    pub vehicle: bool,
-    /// Needs `vehicle`
+    /// Extra model, needs `object`
     pub plate: bool,
-    pub animal: bool,
     /// Pixel motion inside the zones, without recognising what moves
     pub motion: bool,
 }
@@ -41,29 +41,22 @@ impl AiTasks {
     }
 
     fn from_fn(on: impl Fn(&str) -> bool) -> Self {
+        // Configurations saved while the three were separate switches may name only some of them
+        let object = OBJECTS.iter().any(|t| on(t));
         Self {
-            person: on("person"),
-            face: on("face"),
-            vehicle: on("vehicle"),
-            plate: on("plate"),
-            animal: on("animal"),
+            object,
+            face: object && on("face"),
+            plate: object && on("plate"),
             motion: on("motion"),
         }
-    }
-
-    /// Whether YOLO is needed at all
-    pub fn any_object(self) -> bool {
-        self.person || self.vehicle || self.animal
     }
 
     /// For the log
     pub fn describe(self) -> String {
         let names = [
-            (self.person, "Người"),
+            (self.object, "Người, Phương tiện, Động vật"),
             (self.face, "Khuôn mặt"),
-            (self.vehicle, "Phương tiện"),
             (self.plate, "Biển số"),
-            (self.animal, "Động vật"),
             (self.motion, "Chuyển động"),
         ];
         let on: Vec<&str> = names.iter().filter(|n| n.0).map(|n| n.1).collect();
@@ -120,10 +113,14 @@ pub fn validate_ai_tasks(raw: &str) -> Result<String, String> {
         return Err(format!("Loại nhận diện không hợp lệ: '{}'", unknown));
     }
     let has = |t: &str| wanted.contains(&t);
-    if (has("face") && !has("person")) || (has("plate") && !has("vehicle")) {
-        return Err("Khuôn mặt cần bật Người, biển số cần bật Phương tiện".to_string());
+    let object = OBJECTS.iter().any(|t| has(t));
+    if !object && (has("face") || has("plate")) {
+        return Err("Khuôn mặt và biển số cần bật nhận diện đối tượng".to_string());
     }
-    let ordered: Vec<&str> = ALL.into_iter().filter(|t| has(t)).collect();
+    let ordered: Vec<&str> = ALL
+        .into_iter()
+        .filter(|t| has(t) || (object && OBJECTS.contains(t)))
+        .collect();
     Ok(ordered.join(","))
 }
 
@@ -146,9 +143,17 @@ mod tests {
     }
 
     #[test]
+    fn people_vehicles_and_animals_go_together() {
+        let only_animals = AiTasks::from_fn(|t| t == "animal" || t == "face");
+        assert!(only_animals.object && only_animals.face && !only_animals.plate);
+        let motion = AiTasks::from_fn(|t| t == "motion" || t == "face");
+        assert!(motion.motion && !motion.object && !motion.face);
+    }
+
+    #[test]
     fn validates_task_lists() {
         assert_eq!(validate_ai_tasks(LEGACY_DEFAULT).unwrap(), "");
-        assert_eq!(validate_ai_tasks(" motion, person ").unwrap(), "person,motion");
+        assert_eq!(validate_ai_tasks(" motion, person ").unwrap(), "person,vehicle,animal,motion");
         assert!(validate_ai_tasks("face").is_err());
         assert!(validate_ai_tasks("person,ufo").is_err());
     }

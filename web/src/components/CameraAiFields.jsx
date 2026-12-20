@@ -2,14 +2,21 @@ import React from 'react';
 import { Activity } from 'lucide-react';
 import { TechCheckbox, TechSelect, TechSwitch } from './TechUI';
 
+// One YOLO model finds all three, so they are a single choice; face & plate are extra models
+const OBJECTS = ['person', 'vehicle', 'animal'];
 const TASKS = [
-  { id: 'person', label: 'Người' },
-  { id: 'face', label: 'Khuôn mặt', needs: 'person' },
-  { id: 'vehicle', label: 'Phương tiện' },
-  { id: 'plate', label: 'Biển số', needs: 'vehicle' },
-  { id: 'animal', label: 'Động vật' },
+  { id: 'object', label: 'Người, phương tiện, động vật' },
+  { id: 'face', label: 'Khuôn mặt (model riêng)', needs: 'object' },
+  { id: 'plate', label: 'Biển số (model riêng)', needs: 'object' },
   { id: 'motion', label: 'Chuyển động' },
 ];
+
+const parseTasks = (raw) => {
+  const saved = raw.split(',');
+  return TASKS.map((t) => t.id).filter((id) =>
+    id === 'object' ? OBJECTS.some((o) => saved.includes(o)) : saved.includes(id)
+  );
+};
 
 const SENSITIVITY_OPTIONS = [
   { value: 'low', label: 'Thấp (ít báo nhầm)' },
@@ -31,8 +38,12 @@ const DEFAULT_MOTION_HOURS = '18:00-06:00';
  */
 export default function CameraAiFields({ value, onChange, hasZones }) {
   const isGlobal = value.ai_tasks === '';
-  const tasks = value.ai_tasks.split(',').filter((t) => t && t !== 'none');
-  const setTasks = (list) => onChange({ ...value, ai_tasks: list.join(',') || 'none' });
+  const tasks = parseTasks(value.ai_tasks);
+  const setTasks = (list) =>
+    onChange({
+      ...value,
+      ai_tasks: list.flatMap((t) => (t === 'object' ? OBJECTS : t)).join(',') || 'none',
+    });
 
   const [motionFrom, motionTo] = value.motion_hours.split('-');
   // A cleared time input reports '', which is no valid window
@@ -60,7 +71,7 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
 
       <TechSwitch
         checked={isGlobal}
-        onChange={(on) => onChange({ ...value, ai_tasks: on ? '' : 'person,vehicle,animal' })}
+        onChange={(on) => onChange({ ...value, ai_tasks: on ? '' : OBJECTS.join(',') })}
         label="Dùng cài đặt chung"
         description="Theo Cài đặt → Phát hiện AI. Tắt để chọn riêng cho camera này."
       />

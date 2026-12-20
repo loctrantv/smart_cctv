@@ -3844,9 +3844,7 @@ a {
 
 .vms-live-ai-box {
   position: absolute;
-  border: 2px solid #00d4ff;
-  background: rgba(0, 212, 255, 0.08);
-  box-shadow: 0 0 10px rgba(0, 212, 255, 0.45);
+  border: 1px solid #00d4ff;
   border-radius: 3px;
   pointer-events: none;
   z-index: 18;
@@ -3855,39 +3853,33 @@ a {
 
 .vms-live-ai-box.type-person {
   border-color: #00d4ff;
-  background: rgba(0, 212, 255, 0.08);
 }
 
 .vms-live-ai-box.type-face {
   border-color: #a855f7;
-  background: rgba(168, 85, 247, 0.12);
-  box-shadow: 0 0 12px rgba(168, 85, 247, 0.55);
 }
 
 .vms-live-ai-box.type-animal {
   border-color: #00ff88;
-  background: rgba(0, 255, 136, 0.1);
-  box-shadow: 0 0 10px rgba(0, 255, 136, 0.45);
 }
 
 .vms-live-ai-box.type-vehicle,
 .vms-live-ai-box.type-plate {
   border-color: #ffaa00;
-  background: rgba(255, 170, 0, 0.1);
-  box-shadow: 0 0 10px rgba(255, 170, 0, 0.45);
 }
 
 .vms-live-ai-label {
   position: absolute;
-  top: -19px;
-  left: -2px;
-  padding: 1px 6px;
+  top: -16px;
+  left: -1px;
+  padding: 0 4px;
   border-radius: 3px 3px 3px 0;
   background: #00d4ff;
   color: #000;
-  font-size: 0.64rem;
-  font-weight: 800;
+  font-size: 0.58rem;
+  font-weight: 600;
   font-family: 'JetBrains Mono', monospace;
+  opacity: 0.85;
   white-space: nowrap;
   text-transform: uppercase;
 }

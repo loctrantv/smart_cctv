@@ -744,7 +744,7 @@ impl DetectionEngine {
             let mut state = VisionState::default();
             let mut logged_first_frame = false;
             let mut view = (camera.rotation, camera.lens_type.clone());
-            let mut reader: Option<(FrameReader, (String, String, u64))> = None;
+            let mut reader: Option<(FrameReader, (String, String, u64, i64))> = None;
             let mut stopped = false;
 
             while !stopped {
@@ -764,7 +764,7 @@ impl DetectionEngine {
 
                 // Nothing to look for now (e.g. outside the motion hours): do not decode the stream
                 let tasks = AiTasks::for_camera(&engine.db, &cam);
-                if !tasks.any_object() && !tasks.motion {
+                if !tasks.object && !tasks.motion {
                     reader = None;
                     state = VisionState::reset(state.last_event);
                     tokio::select! {
@@ -780,14 +780,25 @@ impl DetectionEngine {
                     .parse::<u64>()
                     .unwrap_or(500)
                     .clamp(200, 30000);
-                let source = (cam.rtsp_url.clone(), cam.ai_rtsp_url.clone(), interval_ms);
+                let source = (
+                    cam.rtsp_url.clone(),
+                    cam.ai_rtsp_url.clone(),
+                    interval_ms,
+                    cam.rotation,
+                );
                 if reader.as_ref().map(|(_, s)| s) != Some(&source) {
                     let mut urls = vec![format!("{}/{}", engine.go2rtc_rtsp_url, cam.stream_id)];
                     if !cam.ai_rtsp_url.is_empty() {
                         urls.insert(0, format!("{}{}", urls[0], AI_STREAM_SUFFIX));
                     }
                     let log = engine.ws_hub.clone();
-                    let new_reader = FrameReader::spawn(cam.name.clone(), urls, interval_ms, log);
+                    let new_reader = FrameReader::spawn(
+                        cam.name.clone(),
+                        urls,
+                        interval_ms,
+                        cam.rotation,
+                        log,
+                    );
                     reader = Some((new_reader, source));
                 }
                 let Some((active, _)) = reader.as_mut() else {
@@ -1004,7 +1015,7 @@ impl DetectionEngine {
         mut state: VisionState,
     ) -> (VisionState, Option<FramePlan>) {
         let tasks = AiTasks::for_camera(&self.db, camera);
-        if !tasks.any_object() {
+        if !tasks.object {
             state.live_boxes = Default::default();
             if !tasks.motion {
                 return (state, None);
@@ -1027,7 +1038,7 @@ impl DetectionEngine {
         let now = Instant::now();
 
         let mut lenses = Vec::new();
-        if tasks.any_object() {
+        if tasks.object {
             if self.yolo.is_loaded() {
                 let moved = state.gate.update(&img, layout, osd_on_sides, now);
                 for lens in 0..layout.lens_count() {
@@ -1143,9 +1154,9 @@ impl DetectionEngine {
         // YOLOv8n Object Detection (Person / Vehicle / Animal), only on the lenses that need it
         if !plan.lenses.is_empty() {
             let mut previous_boxes = Vec::new();
-            let mut raw_detections = Vec::new();
+            let mut detections = Vec::new();
             for &lens in &plan.lenses {
-                raw_detections.extend(self.yolo.detect_lens(
+                detections.extend(self.yolo.detect_lens(
                     &rgb_img,
                     plan.layout,
                     lens,
@@ -1158,15 +1169,6 @@ impl DetectionEngine {
                 .last_identify
                 .map_or(true, |t| t.elapsed() >= IDENTIFY_EVERY);
             let mut identified = false;
-            let detections: Vec<_> = raw_detections
-                .into_iter()
-                .filter(|d| match d.category.as_str() {
-                    "person" => tasks.person,
-                    "animal" => tasks.animal,
-                    "vehicle" => tasks.vehicle,
-                    _ => true,
-                })
-                .collect();
 
             // Evaluate ByteTrack Tripwire Line Crossing & Zone Intrusion / Loitering
             if tripwire_enabled && (!tripwires.is_empty() || !zones.is_empty()) {
@@ -1627,7 +1629,7 @@ fn is_inside_zones(cx: f64, cy: f64, zones: &[DetectionZone]) -> bool {
     zones.iter().any(|z| z.contains(cx, cy))
 }
 
-/// Draw a high-visibility 3px AI Bounding Box + 6px Corner Accents directly onto an RgbImage buffer
+/// Draw a thin AI bounding box directly onto an RgbImage buffer, 1px per 1000px of picture size
 fn draw_ai_bounding_box(
     img: &mut RgbImage,
     nx: f64,
@@ -1648,7 +1650,7 @@ fn draw_ai_bounding_box(
     let y2 = (((ny + nh).clamp(0.0, 1.0) * img_h as f64).round() as i32)
         .clamp(y1 as i32 + 1, img_h as i32 - 1) as u32;
 
-    let thickness = 3u32;
+    let thickness = (img_w.max(img_h) / 1000).clamp(1, 3);
     let rgb_pixel = image::Rgb(color);
 
     // Top & Bottom horizontal edges
@@ -1668,15 +1670,6 @@ fn draw_ai_bounding_box(
         for y in y1..=y2 {
             img.put_pixel(xl, y, rgb_pixel);
             img.put_pixel(xr, y, rgb_pixel);
-        }
-    }
-
-    // Top-left Label Banner Bar (12px height accent)
-    let banner_w = (x2 - x1).min(110);
-    let banner_h = 8u32.min(y2 - y1);
-    for dy in 0..banner_h {
-        for dx in 0..banner_w {
-            img.put_pixel((x1 + dx).min(img_w - 1), (y1 + dy).min(img_h - 1), rgb_pixel);
         }
     }
 }
