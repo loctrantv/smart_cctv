@@ -126,9 +126,10 @@ Mở camera → **Vùng & AI**:
 - **Lưu video khi phát hiện**: áp dụng cho cả đối tượng AI lẫn chuyển động; chọn riêng cho từng camera hoặc theo công tắc chung trong **Cài đặt → Phát hiện AI**.
 - **Ghi trước khi phát hiện**: camera có lưu video sự kiện giữ sẵn 10 giây gần nhất trong RAM (0–15 giây, chỉnh trong **Cài đặt → Phát hiện AI**) và ghép vào đầu video. Video được sao chép, không giải mã, nên hầu như không tốn CPU.
 - **Chuyển động liên tục tối thiểu**: cùng một vật phải di chuyển liên tục 1 giây (chỉnh được) mới báo và quay video.
-- **Khung giờ báo chuyển động**: chọn riêng cho từng camera, có thể qua đêm (ví dụ `18:00`–`06:00`), theo giờ của máy chủ (kiểm tra bằng `timedatectl`). Ngoài khung giờ, camera chỉ bật Chuyển động sẽ ngừng giải mã luồng.
+- **AI và chuyển động độc lập**: bật được cùng lúc, mỗi bên có giãn cách chống spam riêng. Chuyển động của đối tượng AI đã nhận ra không báo lặp lại. AI luôn chạy cả ngày.
+- **Khung giờ báo chuyển động**: chọn chung trong Cài đặt hoặc riêng cho từng camera, có thể qua đêm (ví dụ `18:00`–`06:00`), theo giờ của máy chủ (kiểm tra bằng `timedatectl`). Ngoài khung giờ, camera chỉ bật Chuyển động sẽ ngừng giải mã luồng.
 - **Vùng giám sát**: vẽ chữ nhật hoặc đa giác (tối đa 24 góc), sau đó kéo để dời, chỉnh, thêm hoặc xóa góc. `Ctrl+Z` hoàn tác, `Delete` xóa, `Esc` hủy.
-- **Camera nhìn đường xa hoặc tối**: bấm **Cảnh xa / tối: chỉ báo chuyển động** rồi vẽ vùng sát mặt đường. Chế độ này không chạy YOLO nên rất nhẹ. Vật ở xa cần nhiều điểm ảnh, vì vậy nên dùng luồng chính hoặc luồng phụ độ phân giải cao. Dải 5–6% sát mép trên/dưới (nơi camera in đồng hồ) luôn được bỏ qua.
+- **Camera nhìn đường xa hoặc tối**: bật **Báo chuyển động** với độ nhạy **Cao** rồi vẽ vùng sát mặt đường. Nếu tắt Nhận dạng AI thì không chạy YOLO nên rất nhẹ. Vật ở xa cần nhiều điểm ảnh, vì vậy nên dùng luồng chính hoặc luồng phụ độ phân giải cao. Dải 5–6% sát mép trên/dưới (nơi camera in đồng hồ) luôn được bỏ qua.
 
 > Hàng rào ảo và lảng vảng cần nhận diện đối tượng (Người, Phương tiện hoặc Động vật).
 

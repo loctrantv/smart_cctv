@@ -73,6 +73,14 @@ const IDENTIFY_EVERY: Duration = Duration::from_secs(2);
 /// The web UI drops live boxes after 4.5s without an update
 const LIVE_BOX_REFRESH: Duration = Duration::from_secs(2);
 
+/// When events were last saved. AI and motion have separate cooldowns, so that neither hides the
+/// other: a parked car is recognised over and over and would otherwise use up every turn.
+#[derive(Debug, Clone, Copy, Default)]
+struct LastEvents {
+    object: Option<Instant>,
+    motion: Option<Instant>,
+}
+
 /// What a vision worker remembers between two frames of its camera
 #[derive(Default)]
 struct VisionState {
@@ -84,14 +92,14 @@ struct VisionState {
     last_broadcast: Option<Instant>,
     last_identify: Option<Instant>,
     zone_motion: ZoneMotion,
-    last_event: Option<Instant>,
+    last_events: LastEvents,
 }
 
 impl VisionState {
-    /// Forget everything about the picture, but keep the event cooldown running
-    fn reset(last_event: Option<Instant>) -> Self {
+    /// Forget everything about the picture, but keep the event cooldowns running
+    fn reset(last_events: LastEvents) -> Self {
         Self {
-            last_event,
+            last_events,
             ..Default::default()
         }
     }
@@ -759,14 +767,14 @@ impl DetectionEngine {
                 if view != (cam.rotation, cam.lens_type.clone()) {
                     // The learnt background & boxes belong to another orientation
                     view = (cam.rotation, cam.lens_type.clone());
-                    state = VisionState::reset(state.last_event);
+                    state = VisionState::reset(state.last_events);
                 }
 
                 // Nothing to look for now (e.g. outside the motion hours): do not decode the stream
                 let tasks = AiTasks::for_camera(&engine.db, &cam);
                 if !tasks.object && !tasks.motion {
                     reader = None;
-                    state = VisionState::reset(state.last_event);
+                    state = VisionState::reset(state.last_events);
                     tokio::select! {
                         _ = rx.changed() => stopped = true,
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -941,7 +949,7 @@ impl DetectionEngine {
         jpeg: Arc<Vec<u8>>,
         state: VisionState,
     ) -> VisionState {
-        let last_event = state.last_event;
+        let last_events = state.last_events;
         let (engine, cam) = (self.clone(), camera.clone());
         let planned =
             tokio::task::spawn_blocking(move || engine.plan_frame_blocking(&cam, &jpeg, state))
@@ -951,7 +959,7 @@ impl DetectionEngine {
             Ok((state, None)) => return state,
             Err(e) => {
                 tracing::error!("[AI DET] Frame planning failed for {}: {}", camera.name, e);
-                return VisionState::reset(last_event);
+                return VisionState::reset(last_events);
             }
         };
 
@@ -973,23 +981,18 @@ impl DetectionEngine {
             .parse::<u64>()
             .unwrap_or(30)
             .clamp(5, 300);
-        let can_save_event =
-            last_event.map_or(true, |t| t.elapsed() >= Duration::from_secs(cooldown_secs));
+        let cooldown = Duration::from_secs(cooldown_secs);
 
         let (engine, cam) = (self.clone(), camera.clone());
         let analyzed = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (saved, rec) =
-                engine.analyze_frame_blocking(&cam, plan, &mut state, can_save_event);
-            (state, saved, rec)
+            let rec = engine.analyze_frame_blocking(&cam, plan, &mut state, cooldown);
+            (state, rec)
         })
         .await;
 
         match analyzed {
-            Ok((mut state, saved_event, motion_rec_duration)) => {
-                if saved_event {
-                    state.last_event = Some(Instant::now());
-                }
+            Ok((state, motion_rec_duration)) => {
                 if let Some(dur) = motion_rec_duration {
                     self.recording_mgr
                         .start_event_recording(camera.clone(), dur);
@@ -1002,7 +1005,7 @@ impl DetectionEngine {
                     camera.name,
                     e
                 );
-                VisionState::reset(last_event)
+                VisionState::reset(last_events)
             }
         }
     }
@@ -1115,15 +1118,15 @@ impl DetectionEngine {
     }
 
     /// Runs synchronously on Tokio's dedicated blocking thread pool (`spawn_blocking`).
-    /// Returns `(saved_event, optional_event_recording_duration)`. The latter is independent of the
-    /// event cooldown: it starts a clip, or extends the running one while the object is present.
+    /// Saves the events whose cooldown is over. Returns the event recording duration, if any, which
+    /// is independent of it: it starts a clip, or extends the running one while the object is present.
     fn analyze_frame_blocking(
         &self,
         camera: &CameraRow,
         plan: FramePlan,
         state: &mut VisionState,
-        can_save_event: bool,
-    ) -> (bool, Option<u64>) {
+        cooldown: Duration,
+    ) -> Option<u64> {
         let rgb_img = plan.img.into_rgb8();
 
         // Parse configured zones & tripwires
@@ -1329,8 +1332,10 @@ impl DetectionEngine {
             self.broadcast_live_boxes(camera, state, &[]);
         }
 
-        // Motion inside the zones, reported unless an object was recognised in this frame
-        if triggered_events.is_empty() && !plan.motion.is_empty() {
+        // Motion inside the zones, reported alongside the recognised objects unless it is one of them
+        let mut motion = plan.motion;
+        motion.retain(|m| !state.live_boxes.iter().flatten().any(|b| is_motion_of(m, b)));
+        if !motion.is_empty() {
             let lens_of = |m: &MotionBox| {
                 let second = match plan.layout {
                     LensLayout::Single => false,
@@ -1339,8 +1344,7 @@ impl DetectionEngine {
                 };
                 plan.layout.lens_id(second as usize)
             };
-            let boxes: Vec<_> = plan
-                .motion
+            let boxes: Vec<_> = motion
                 .iter()
                 .map(|m| {
                     json!({
@@ -1357,7 +1361,7 @@ impl DetectionEngine {
                 .collect();
             self.broadcast_live_boxes(camera, state, &boxes);
 
-            let largest = plan.motion[0];
+            let largest = motion[0];
             let lens = lens_of(&largest);
             let (cx, cy) = (largest.x + largest.w * 0.5, largest.y + largest.h * 0.5);
             let mut label = "Chuyển động".to_string();
@@ -1378,7 +1382,7 @@ impl DetectionEngine {
         }
 
         if triggered_events.is_empty() {
-            return (false, None);
+            return None;
         }
 
         // A parked vehicle is no reason to record day and night: vehicles count only with motion
@@ -1401,8 +1405,14 @@ impl DetectionEngine {
         } else {
             None
         };
-        if !can_save_event {
-            return (false, rec_duration);
+        let is_due = |last: Option<Instant>| last.map_or(true, |t| t.elapsed() >= cooldown);
+        let due = (
+            is_due(state.last_events.object),
+            is_due(state.last_events.motion),
+        );
+        triggered_events.retain(|e| if e.0 == "motion" { due.1 } else { due.0 });
+        if triggered_events.is_empty() {
+            return rec_duration;
         }
 
         // Draw vivid AI Bounding Boxes + Corner Brackets directly onto the snapshot image in RAM before saving!
@@ -1428,10 +1438,10 @@ impl DetectionEngine {
         let rel_snap_path = format!("{}/{}", camera.id, snap_name);
 
         if annotated_img.save(&snap_full_path).is_err() {
-            return (false, rec_duration);
+            return rec_duration;
         }
 
-        // Prioritize the most important event and deduplicate identical events in the same frame
+        // Save only the most important AI event of the frame, plus the motion (always sorted last),
         // so parked vehicles or stationary pets never spam multiple rows per snapshot.
         triggered_events.sort_by(|a, b| {
             let prio = |t: &str| match t {
@@ -1449,17 +1459,18 @@ impl DetectionEngine {
                 .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
         });
 
-        let mut deduped = Vec::new();
-        for ev in triggered_events {
-            if !deduped.iter().any(|existing: &(String, String, f64, Option<String>, (f64, f64, f64, f64), String)| existing.0 == ev.0 && existing.1 == ev.1) {
-                deduped.push(ev);
+        let last = triggered_events.len() - 1;
+        for (i, event) in triggered_events.into_iter().enumerate() {
+            let (evt_type, label, conf, face_id, (bx, by, bw, bh), meta) = event;
+            let is_motion = evt_type == "motion";
+            if i != 0 && !(i == last && is_motion) {
+                continue;
             }
-            if deduped.len() >= 1 {
-                break;
+            if is_motion {
+                state.last_events.motion = Some(Instant::now());
+            } else {
+                state.last_events.object = Some(Instant::now());
             }
-        }
-
-        for (evt_type, label, conf, face_id, (bx, by, bw, bh), meta) in deduped {
             self.record_event(
                 camera,
                 &evt_type,
@@ -1473,7 +1484,7 @@ impl DetectionEngine {
         }
 
         cleanup_camera_snapshots(&cam_snap_dir, 150);
-        (true, rec_duration)
+        rec_duration
     }
 
     async fn process_camera_audio(&self, camera: &CameraRow) {
@@ -1622,6 +1633,17 @@ impl DetectionEngine {
     }
 }
 
+/// Whether a moving area mostly lies on a recognised object, given as a live box
+fn is_motion_of(m: &MotionBox, object: &serde_json::Value) -> bool {
+    let num = |k: &str| object[k].as_f64().unwrap_or(0.0);
+    let (x, y, w, h) = (num("x"), num("y"), num("w"), num("h"));
+    // The changed pixels trail behind a moving object
+    let (dx, dy) = (w * 0.2, h * 0.2);
+    let overlap_x = (m.x + m.w).min(x + w + dx) - m.x.max(x - dx);
+    let overlap_y = (m.y + m.h).min(y + h + dy) - m.y.max(y - dy);
+    overlap_x > 0.0 && overlap_y > 0.0 && overlap_x * overlap_y >= m.w * m.h * 0.5
+}
+
 fn is_inside_zones(cx: f64, cy: f64, zones: &[DetectionZone]) -> bool {
     if zones.is_empty() {
         return true;
@@ -1751,5 +1773,26 @@ fn cleanup_camera_snapshots(dir: &std::path::Path, max_files: usize) {
         for f in files.into_iter().take(to_remove) {
             let _ = fs::remove_file(f);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_motion_of_an_object_from_other_motion() {
+        let car = json!({ "x": 0.1, "y": 0.5, "w": 0.2, "h": 0.2 });
+        let motion = |x, y, w, h| MotionBox {
+            x,
+            y,
+            w,
+            h,
+            strength: 1.0,
+        };
+        assert!(is_motion_of(&motion(0.12, 0.52, 0.1, 0.1), &car));
+        assert!(is_motion_of(&motion(0.08, 0.5, 0.2, 0.2), &car), "trailing");
+        assert!(!is_motion_of(&motion(0.6, 0.5, 0.1, 0.1), &car), "elsewhere");
+        assert!(!is_motion_of(&motion(0.0, 0.0, 1.0, 1.0), &car), "much larger");
     }
 }

@@ -17,6 +17,7 @@ pub fn allowed_settings_keys() -> HashSet<&'static str> {
         "detection.cooldown_seconds",
         "detection.motion_enabled",
         "detection.motion_min_seconds",
+        "detection.motion_hours",
         "detection.person_enabled",
         "detection.face_enabled",
         "detection.vehicle_enabled",
@@ -65,7 +66,8 @@ pub struct CameraRow {
     pub ai_tasks: String,
     /// "low" | "medium" | "high"
     pub motion_sensitivity: String,
-    /// Daily window of the motion task, "HH:MM-HH:MM" in server time ('' = all day)
+    /// Daily window of the motion task, "HH:MM-HH:MM" in server time. '' = all day, or
+    /// `detection.motion_hours` when `ai_tasks` follows the global settings
     pub motion_hours: String,
     /// Record a clip on detections: "on" | "off" | '' = follow `recording.on_motion_enabled`
     pub event_recording: String,
@@ -323,6 +325,7 @@ impl Database {
             ("detection.cooldown_seconds", "30".to_string()),
             ("detection.motion_enabled", "0".to_string()),
             ("detection.motion_min_seconds", "1".to_string()),
+            ("detection.motion_hours", String::new()),
             ("detection.person_enabled", "1".to_string()),
             ("detection.face_enabled", "1".to_string()),
             ("detection.vehicle_enabled", "1".to_string()),

@@ -25,6 +25,7 @@ import {
   TechFileDropzone,
   useTechDialog,
 } from '../components/TechUI';
+import MotionHoursField from '../components/MotionHoursField';
 import {
   HardDrive,
   Cpu,
@@ -649,7 +650,7 @@ export default function SettingsPage() {
                     })
                   }
                   label="AI Nhận diện Người, Phương tiện & Động vật"
-                  description="Cùng một model YOLO: khung Cyan cho người, Vàng Amber cho xe, Xanh Neon cho chó, mèo."
+                  description="Cùng một model YOLO: khung Cyan cho người, Vàng Amber cho xe, Xanh Neon cho chó, mèo. Chạy cả ngày, bật được cùng lúc với báo chuyển động."
                 />
 
                 {objectsEnabled && (
@@ -685,6 +686,15 @@ export default function SettingsPage() {
                   label="Báo chuyển động trong vùng (không cần nhận ra đối tượng)"
                   description="Mặc định: TẮT để tránh báo nhầm do cây rung/ánh sáng. Nên chỉ bật riêng cho camera cảnh xa hoặc tối, tại trang xem camera → Vùng & AI."
                 />
+
+                {settings['detection.motion_enabled'] === '1' && (
+                  <MotionHoursField
+                    value={settings['detection.motion_hours'] || ''}
+                    onChange={(hours) =>
+                      setSettings({ ...settings, 'detection.motion_hours': hours })
+                    }
+                  />
+                )}
 
                 <TechSwitch
                   checked={settings['recording.on_motion_enabled'] === '1'}

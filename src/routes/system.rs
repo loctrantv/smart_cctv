@@ -11,7 +11,10 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use sysinfo::{Disks, System};
 
-use crate::{db::allowed_settings_keys, security::detect_image_type, AppState};
+use crate::{
+    ai::tasks::validate_motion_hours, db::allowed_settings_keys, security::detect_image_type,
+    AppState,
+};
 
 pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut sys = System::new_all();
@@ -123,6 +126,9 @@ pub async fn update_settings_handler(
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
+                if k == "detection.motion_hours" && validate_motion_hours(&val_str).is_err() {
+                    continue;
+                }
                 let clean: String = val_str.chars().take(200).collect();
                 let _ = conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, datetime('now'))",

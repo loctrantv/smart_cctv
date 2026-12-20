@@ -25,7 +25,12 @@ impl AiTasks {
     pub fn for_camera(db: &Database, camera: &CameraRow) -> Self {
         let mut tasks = Self::configured(db, camera);
         let now = Local::now();
-        tasks.motion &= is_in_hours(&camera.motion_hours, now.hour() * 60 + now.minute());
+        let hours = if camera.motion_hours.is_empty() && camera.ai_tasks.is_empty() {
+            db.get_setting("detection.motion_hours", "")
+        } else {
+            camera.motion_hours.clone()
+        };
+        tasks.motion &= is_in_hours(&hours, now.hour() * 60 + now.minute());
         tasks
     }
 

@@ -1,22 +1,25 @@
 import React from 'react';
-import { Activity } from 'lucide-react';
 import { TechCheckbox, TechSelect, TechSwitch } from './TechUI';
+import MotionHoursField from './MotionHoursField';
 
 // One YOLO model finds all three, so they are a single choice; face & plate are extra models
 const OBJECTS = ['person', 'vehicle', 'animal'];
-const TASKS = [
-  { id: 'object', label: 'Người, phương tiện, động vật' },
-  { id: 'face', label: 'Khuôn mặt (model riêng)', needs: 'object' },
-  { id: 'plate', label: 'Biển số (model riêng)', needs: 'object' },
-  { id: 'motion', label: 'Chuyển động' },
+const EXTRA_MODELS = [
+  { id: 'face', label: 'Khuôn mặt (model riêng)' },
+  { id: 'plate', label: 'Biển số (model riêng)' },
 ];
 
 const parseTasks = (raw) => {
   const saved = raw.split(',');
-  return TASKS.map((t) => t.id).filter((id) =>
-    id === 'object' ? OBJECTS.some((o) => saved.includes(o)) : saved.includes(id)
-  );
+  const has = (id) => saved.includes(id);
+  return { object: OBJECTS.some(has), face: has('face'), plate: has('plate'), motion: has('motion') };
 };
+
+/** '' would mean "follow the global settings", hence 'none' */
+const formatTasks = ({ object, face, plate, motion }) =>
+  [...(object ? OBJECTS : []), object && face && 'face', object && plate && 'plate', motion && 'motion']
+    .filter(Boolean)
+    .join(',') || 'none';
 
 const SENSITIVITY_OPTIONS = [
   { value: 'low', label: 'Thấp (ít báo nhầm)' },
@@ -30,8 +33,6 @@ const RECORDING_OPTIONS = [
   { value: 'off', label: 'Không, chỉ chụp ảnh' },
 ];
 
-const DEFAULT_MOTION_HOURS = '18:00-06:00';
-
 /**
  * What the AI looks for on one camera. `value.ai_tasks` is a comma-separated list,
  * '' = follow the global settings.
@@ -39,62 +40,53 @@ const DEFAULT_MOTION_HOURS = '18:00-06:00';
 export default function CameraAiFields({ value, onChange, hasZones }) {
   const isGlobal = value.ai_tasks === '';
   const tasks = parseTasks(value.ai_tasks);
-  const setTasks = (list) =>
-    onChange({
-      ...value,
-      ai_tasks: list.flatMap((t) => (t === 'object' ? OBJECTS : t)).join(',') || 'none',
-    });
-
-  const [motionFrom, motionTo] = value.motion_hours.split('-');
-  // A cleared time input reports '', which is no valid window
-  const setMotionHours = (from, to) =>
-    from && to && onChange({ ...value, motion_hours: `${from}-${to}` });
-
-  const toggle = ({ id, needs }, on) => {
-    if (on) {
-      setTasks([...new Set([...tasks, id, ...(needs ? [needs] : [])])]);
-    } else {
-      const dependents = TASKS.filter((t) => t.needs === id).map((t) => t.id);
-      setTasks(tasks.filter((t) => t !== id && !dependents.includes(t)));
-    }
-  };
+  const setTasks = (change) =>
+    onChange({ ...value, ai_tasks: formatTasks({ ...tasks, ...change }) });
 
   return (
     <div className="flex flex-col gap-2 vms-region-section">
-      <button
-        type="button"
-        className="btn btn-secondary btn-sm"
-        onClick={() => onChange({ ...value, ai_tasks: 'motion', motion_sensitivity: 'high' })}
-      >
-        <Activity size={13} /> Cảnh xa / tối: chỉ báo chuyển động
-      </button>
-
       <TechSwitch
         checked={isGlobal}
         onChange={(on) => onChange({ ...value, ai_tasks: on ? '' : OBJECTS.join(',') })}
         label="Dùng cài đặt chung"
-        description="Theo Cài đặt → Phát hiện AI. Tắt để chọn riêng cho camera này."
+        description="Theo Cài đặt → Phát hiện AI. Tắt để bật/tắt AI và chuyển động riêng cho camera này."
       />
 
       {!isGlobal && (
+        <TechSwitch
+          checked={tasks.object}
+          onChange={(object) => setTasks({ object })}
+          label="Nhận dạng AI: người, phương tiện, động vật"
+          description="Chạy cả ngày, độc lập với báo chuyển động."
+        />
+      )}
+      {!isGlobal && tasks.object && (
         <div className="vms-ai-task-grid">
-          {TASKS.map((t) => (
+          {EXTRA_MODELS.map(({ id, label }) => (
             <TechCheckbox
-              key={t.id}
-              checked={tasks.includes(t.id)}
-              onChange={(on) => toggle(t, on)}
-              label={t.label}
+              key={id}
+              checked={tasks[id]}
+              onChange={(on) => setTasks({ [id]: on })}
+              label={label}
             />
           ))}
         </div>
       )}
-      {!isGlobal && tasks.length === 0 && (
+      {!isGlobal && (
+        <TechSwitch
+          checked={tasks.motion}
+          onChange={(motion) => setTasks({ motion })}
+          label="Báo chuyển động"
+          description="Không cần nhận ra đối tượng, hợp với cảnh xa hoặc tối (nên đặt độ nhạy Cao)."
+        />
+      )}
+      {!isGlobal && !tasks.object && !tasks.motion && (
         <p className="text-xs" style={{ color: 'var(--danger)' }}>
-          Chọn ít nhất một mục, hoặc dùng nút Tắt AI của camera.
+          Bật ít nhất một mục, hoặc dùng nút Tắt AI của camera.
         </p>
       )}
 
-      {(isGlobal || tasks.includes('motion')) && (
+      {(isGlobal || tasks.motion) && (
         <>
           <div className="text-xs font-bold">Độ nhạy chuyển động</div>
           <TechSelect
@@ -104,39 +96,14 @@ export default function CameraAiFields({ value, onChange, hasZones }) {
             options={SENSITIVITY_OPTIONS}
             style={{ width: '100%' }}
           />
-          <TechSwitch
-            checked={value.motion_hours !== ''}
-            onChange={(on) => onChange({ ...value, motion_hours: on ? DEFAULT_MOTION_HOURS : '' })}
-            label="Chỉ báo chuyển động trong khung giờ"
-            description="Tắt = cả ngày. Không ảnh hưởng nhận diện Người, Phương tiện, Động vật."
+          <MotionHoursField
+            value={value.motion_hours}
+            onChange={(motion_hours) => onChange({ ...value, motion_hours })}
+            offMeaning={isGlobal ? 'theo cài đặt chung' : 'cả ngày'}
           />
-          {value.motion_hours !== '' && (
-            <>
-              <div className="flex items-center gap-2">
-                <input
-                  type="time"
-                  className="form-input"
-                  aria-label="Giờ bắt đầu"
-                  value={motionFrom}
-                  onChange={(e) => setMotionHours(e.target.value, motionTo)}
-                />
-                <span className="text-xs">đến</span>
-                <input
-                  type="time"
-                  className="form-input"
-                  aria-label="Giờ kết thúc"
-                  value={motionTo}
-                  onChange={(e) => setMotionHours(motionFrom, e.target.value)}
-                />
-              </div>
-              <p className="text-xs text-muted">
-                Theo giờ của máy chủ{motionFrom > motionTo ? ', kết thúc vào hôm sau' : ''}.
-              </p>
-            </>
-          )}
         </>
       )}
-      {tasks.includes('motion') && !hasZones && (
+      {tasks.motion && !hasZones && (
         <p className="text-xs" style={{ color: 'var(--warning)' }}>
           Nên vẽ vùng sát khu vực cần theo dõi: vùng càng gọn, vật ở xa càng dễ được phát hiện và ít
           báo nhầm do cây hoặc ánh sáng.
