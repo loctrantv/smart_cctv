@@ -262,6 +262,8 @@ impl Database {
         .expect("Failed to initialize database schema");
 
         // Safe column migrations for existing databases
+        // See services::play_index; NULL = not built yet, empty = the file needs none
+        let _ = conn.execute("ALTER TABLE recordings ADD COLUMN play_index BLOB", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN detection_zone TEXT DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN tripwire_config TEXT DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE cameras ADD COLUMN ai_tasks TEXT DEFAULT ''", []);

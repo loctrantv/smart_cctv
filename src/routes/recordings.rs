@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::SeekFrom;
+use std::io::{Cursor, SeekFrom};
+use std::path::Path as FsPath;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -13,10 +15,15 @@ use axum::{
 use rusqlite::{params, types::Value as SqlValue, OptionalExtension};
 use serde_json::json;
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::{db::RecordingRow, security::resolve_safe_path, AppState};
+use crate::{
+    db::RecordingRow,
+    security::resolve_safe_path,
+    services::{play_index::PlayIndex, recording::store_play_index},
+    AppState,
+};
 
 pub async fn list_recordings_handler(
     State(state): State<Arc<AppState>>,
@@ -123,6 +130,7 @@ pub async fn list_recordings_handler(
     }))
 }
 
+/// Days are those of the timeline in the web UI, which shows Vietnam time (UTC+7)
 pub async fn timeline_handler(
     State(state): State<Arc<AppState>>,
     Path(camera_id): Path<String>,
@@ -139,7 +147,7 @@ pub async fn timeline_handler(
     let (recordings, events) = state.db.with_conn(|conn| {
         let mut recs = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, start_time, end_time, duration_seconds, status FROM recordings WHERE camera_id = ?1 AND date(start_time) = ?2 ORDER BY start_time ASC",
+            "SELECT id, start_time, end_time, duration_seconds, status FROM recordings WHERE camera_id = ?1 AND date(start_time, '+7 hours') = ?2 ORDER BY start_time ASC",
         ) {
             if let Ok(rows) = stmt.query_map(params![camera_id, date], |r| {
                 Ok(json!({
@@ -158,7 +166,7 @@ pub async fn timeline_handler(
 
         let mut evts = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, type, label, confidence, timestamp, snapshot_path FROM events WHERE camera_id = ?1 AND date(timestamp) = ?2 ORDER BY timestamp ASC",
+            "SELECT id, type, label, confidence, timestamp, snapshot_path FROM events WHERE camera_id = ?1 AND date(timestamp, '+7 hours') = ?2 ORDER BY timestamp ASC",
         ) {
             if let Ok(rows) = stmt.query_map(params![camera_id, date], |r| {
                 Ok(json!({
@@ -194,12 +202,12 @@ pub async fn recording_dates_handler(
         let mut list = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             r#"
-            SELECT DISTINCT date(start_time) as date,
+            SELECT DISTINCT date(start_time, '+7 hours') as date,
               COUNT(*) as recording_count,
               SUM(duration_seconds) as total_seconds
             FROM recordings
             WHERE camera_id = ?1
-            GROUP BY date(start_time)
+            GROUP BY date(start_time, '+7 hours')
             ORDER BY date DESC
             LIMIT 90
             "#,
@@ -222,23 +230,125 @@ pub async fn recording_dates_handler(
     Json(dates)
 }
 
-/// Zero-copy HTTP 206 Byte-Range Video Streaming with `Accept-Ranges: bytes` & `X-Accel-Buffering: no`
+/// How long a viewing of an unfinished recording keeps seeing the same file contents
+const LIVE_INDEX_TTL: Duration = Duration::from_secs(3600);
+
+/// The index to stream a recording with, `None` if the file can be streamed as it is.
+/// `viewing` tells apart the times the player was opened: all requests of one have to get the same
+/// bytes, although an unfinished file keeps growing.
+async fn play_index(
+    state: &AppState,
+    id: &str,
+    viewing: &str,
+    full_path: &FsPath,
+    finished: bool,
+    stored: Option<Vec<u8>>,
+) -> Option<Arc<PlayIndex>> {
+    if let Some(blob) = stored {
+        return PlayIndex::from_blob(&blob).map(Arc::new);
+    }
+    let key = format!("{}/{}", id, viewing);
+    if !finished {
+        let mut live = state.live_indexes.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|_, (used, _)| used.elapsed() < LIVE_INDEX_TTL);
+        if let Some((used, index)) = live.get_mut(&key) {
+            *used = Instant::now();
+            return index.clone();
+        }
+    }
+
+    let path = full_path.to_path_buf();
+    let built = tokio::task::spawn_blocking(move || PlayIndex::build(&path)).await;
+    let index = match built {
+        Ok(Ok(index)) => index,
+        Ok(Err(e)) => {
+            tracing::warn!("[REC] Cannot index {:?}: {}", full_path, e);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if finished {
+        store_play_index(&state.db, id, index.as_ref());
+        return index.map(Arc::new);
+    }
+    let index = index.map(Arc::new);
+    let mut live = state.live_indexes.lock().unwrap_or_else(|e| e.into_inner());
+    // A simultaneous request may have been faster; both have to use the same index
+    live.entry(key).or_insert((Instant::now(), index)).1.clone()
+}
+
+/// First and last byte of a `Range` header; `Err` if it lies outside the file
+fn parse_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some((from, to)) = header
+        .and_then(|h| h.strip_prefix("bytes="))
+        .and_then(|r| r.split_once('-'))
+    else {
+        return Ok(None);
+    };
+    let last = size - 1;
+    let (start, end) = match (from.trim().parse::<u64>(), to.trim().parse::<u64>()) {
+        (Ok(start), Ok(end)) => (start, end.min(last)),
+        (Ok(start), Err(_)) => (start, last),
+        (Err(_), Ok(count)) if count > 0 => (size.saturating_sub(count), last),
+        _ => return Ok(None),
+    };
+    if start > end {
+        return Err(());
+    }
+    Ok(Some((start, end)))
+}
+
+/// Bytes `start..=end` of the file with the index inserted
+async fn open_indexed(
+    path: &FsPath,
+    index: Option<&PlayIndex>,
+    start: u64,
+    end: u64,
+) -> std::io::Result<impl AsyncRead> {
+    let (split, table) = index.map_or((0, &[][..]), |i| (i.split, &i.sidx[..]));
+    let table_end = split + table.len() as u64;
+    // The requested part of one of the three sections, relative to the start of that section
+    let part = |from: u64, to: u64| {
+        let a = start.clamp(from, to);
+        let b = (end + 1).clamp(from, to);
+        (a - from, b.saturating_sub(a))
+    };
+
+    let (head_at, head_len) = part(0, split);
+    let mut head = File::open(path).await?;
+    head.seek(SeekFrom::Start(head_at)).await?;
+
+    let (table_at, table_len) = part(split, table_end);
+    let table = table[table_at as usize..(table_at + table_len) as usize].to_vec();
+
+    let (tail_at, tail_len) = part(table_end, u64::MAX);
+    let mut tail = File::open(path).await?;
+    tail.seek(SeekFrom::Start(split + tail_at)).await?;
+
+    Ok(head
+        .take(head_len)
+        .chain(Cursor::new(table))
+        .chain(tail.take(tail_len)))
+}
+
+/// HTTP 206 Byte-Range Video Streaming with `Accept-Ranges: bytes` & `X-Accel-Buffering: no`
 pub async fn stream_recording_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let rel_path_opt: Option<String> = state.db.with_conn(|conn| {
+    let row: Option<(String, String, Option<Vec<u8>>)> = state.db.with_conn(|conn| {
         conn.query_row(
-            "SELECT file_path FROM recordings WHERE id = ?1",
+            "SELECT file_path, status, play_index FROM recordings WHERE id = ?1",
             params![id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .unwrap_or(None)
     });
 
-    let Some(rel_path) = rel_path_opt else {
+    let Some((rel_path, status, stored)) = row else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Không tìm thấy bản ghi" })),
@@ -262,8 +372,7 @@ pub async fn stream_recording_handler(
             .into_response();
     };
 
-    let file_size = meta.len();
-    if file_size == 0 {
+    if meta.len() == 0 {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "File video rỗng" })),
@@ -271,82 +380,48 @@ pub async fn stream_recording_handler(
             .into_response();
     }
 
+    let viewing = query.get("v").map_or("", |v| v.as_str());
+    let finished = status != "recording";
+    let index = play_index(&state, &id, viewing, &full_path, finished, stored).await;
+    let size = index.as_ref().map_or(meta.len(), |i| i.total_len());
+
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let Ok(range) = parse_range(range_header, size) else {
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [
+                (header::CONTENT_RANGE, format!("bytes */{}", size)),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+            ],
+            Body::empty(),
+        )
+            .into_response();
+    };
 
-    if let Some(range_str) = range_header {
-        if let Some(stripped) = range_str.strip_prefix("bytes=") {
-            let mut parts = stripped.split('-');
-            let start = parts
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let end = parts
-                .next()
-                .and_then(|s| if s.is_empty() { None } else { s.parse::<u64>().ok() })
-                .unwrap_or(file_size - 1)
-                .min(file_size - 1);
-
-            if start >= file_size || start > end {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [
-                        (header::CONTENT_RANGE, format!("bytes */{}", file_size)),
-                        (header::ACCEPT_RANGES, "bytes".to_string()),
-                    ],
-                    Body::empty(),
-                )
-                    .into_response();
-            }
-
-            let chunk_size = end - start + 1;
-            let Ok(mut file) = File::open(&full_path).await else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            };
-            if file.seek(SeekFrom::Start(start)).await.is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-
-            let stream = ReaderStream::new(file.take(chunk_size));
-            return (
-                StatusCode::PARTIAL_CONTENT,
-                [
-                    (
-                        header::CONTENT_RANGE,
-                        format!("bytes {}-{}/{}", start, end, file_size),
-                    ),
-                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                    (header::CONTENT_LENGTH, chunk_size.to_string()),
-                    (header::CONTENT_TYPE, "video/mp4".to_string()),
-                    (
-                        header::HeaderName::from_static("x-accel-buffering"),
-                        "no".to_string(),
-                    ),
-                ],
-                Body::from_stream(stream),
-            )
-                .into_response();
-        }
-    }
-
-    let Ok(file) = File::open(&full_path).await else {
+    let (start, end) = range.unwrap_or((0, size - 1));
+    let Ok(reader) = open_indexed(&full_path, index.as_deref(), start, end).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let stream = ReaderStream::new(file);
-
-    (
-        StatusCode::OK,
+    let mut response = (
         [
             (header::ACCEPT_RANGES, "bytes".to_string()),
-            (header::CONTENT_LENGTH, file_size.to_string()),
+            (header::CONTENT_LENGTH, (end - start + 1).to_string()),
             (header::CONTENT_TYPE, "video/mp4".to_string()),
             (
                 header::HeaderName::from_static("x-accel-buffering"),
                 "no".to_string(),
             ),
         ],
-        Body::from_stream(stream),
+        Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024)),
     )
-        .into_response()
+        .into_response();
+    if range.is_some() {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(value) = format!("bytes {}-{}/{}", start, end, size).parse() {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
 }
 
 pub async fn delete_recording_handler(
@@ -380,4 +455,40 @@ pub async fn delete_recording_handler(
     });
 
     Json(json!({ "message": "Đã xóa bản ghi" })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_byte_ranges() {
+        assert_eq!(parse_range(None, 100), Ok(None));
+        assert_eq!(parse_range(Some("bytes=0-"), 100), Ok(Some((0, 99))));
+        assert_eq!(parse_range(Some("bytes=10-500"), 100), Ok(Some((10, 99))));
+        assert_eq!(parse_range(Some("bytes=-30"), 100), Ok(Some((70, 99))));
+        assert_eq!(parse_range(Some("bytes=100-"), 100), Err(()));
+    }
+
+    #[tokio::test]
+    async fn inserts_the_index_at_any_range() {
+        let path = std::env::temp_dir().join(format!("{}.bin", uuid::Uuid::new_v4()));
+        fs::write(&path, b"HEADfragments+trailer").unwrap();
+        let index = PlayIndex {
+            split: 4,
+            end: 13,
+            sidx: b"[table]".to_vec(),
+        };
+        let whole = b"HEAD[table]fragments";
+        assert_eq!(index.total_len(), whole.len() as u64);
+        for start in 0..whole.len() {
+            for end in start..whole.len() {
+                let reader = open_indexed(&path, Some(&index), start as u64, end as u64).await;
+                let mut out = Vec::new();
+                Box::pin(reader.unwrap()).read_to_end(&mut out).await.unwrap();
+                assert_eq!(out, &whole[start..=end], "{}-{}", start, end);
+            }
+        }
+        fs::remove_file(&path).unwrap();
+    }
 }

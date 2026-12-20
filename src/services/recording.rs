@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::db::{CameraRow, Database};
 use crate::security::resolve_safe_path;
+use crate::services::play_index::PlayIndex;
 use crate::services::pre_buffer::{PreBuffer, Preroll};
 use crate::ws::WsHub;
 
@@ -35,6 +36,17 @@ struct ActiveRecSession {
 struct CameraBuffer {
     source: (String, u64),
     buffer: Arc<PreBuffer>,
+}
+
+/// Remembers the index of a finished file; `None` = it can be streamed without
+pub fn store_play_index(db: &Database, recording_id: &str, index: Option<&PlayIndex>) {
+    let blob = index.map(PlayIndex::to_blob).unwrap_or_default();
+    db.with_conn(|conn| {
+        let _ = conn.execute(
+            "UPDATE recordings SET play_index = ?1 WHERE id = ?2",
+            params![blob, recording_id],
+        );
+    });
 }
 
 #[derive(Clone)]
@@ -376,6 +388,13 @@ impl RecordingManager {
                             "UPDATE recordings SET end_time = datetime('now'), duration_seconds = ?1, size_bytes = ?2, status = 'completed' WHERE id = ?3",
                             params![elapsed_secs, size_bytes, segment_rec_id],
                         );
+                    });
+                    // Now, while the file is still in the disk cache, rather than on first playback
+                    let (db, id, path) = (mgr.db.clone(), segment_rec_id.clone(), full_path.clone());
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(index) = PlayIndex::build(&path) {
+                            store_play_index(&db, &id, index.as_ref());
+                        }
                     });
                 } else {
                     let _ = fs::remove_file(&full_path);

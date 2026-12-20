@@ -12,6 +12,7 @@ import {
 import { describeCameraView, isSingleLens } from '../utils/cameraView';
 import { boundsOf, parseRegions, rectPoints, serializeRegions } from '../utils/regions';
 import VideoPlayer from '../components/VideoPlayer';
+import { ImageZoomModal } from './Events';
 import CameraAiFields from '../components/CameraAiFields';
 import { RegionOverlay, RegionPanel, useRegionEditor } from '../components/RegionEditor';
 import { TechSelect, useTechDialog } from '../components/TechUI';
@@ -46,6 +47,7 @@ export default function CameraView() {
   const [camera, setCamera] = useState(null);
   const [allCameras, setAllCameras] = useState([]);
   const [cameraEvents, setCameraEvents] = useState([]);
+  const [zoomEvent, setZoomEvent] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const [lensMode, setLensMode] = useState('split');
@@ -127,6 +129,11 @@ export default function CameraView() {
         'error'
       );
     }
+  };
+
+  const openPlayback = (evt) => {
+    const query = new URLSearchParams({ camera_id: camera.id, at: evt.timestamp });
+    navigate(`/playback?${query}`);
   };
 
   const toggleRecording = async () => {
@@ -435,7 +442,12 @@ export default function CameraView() {
               ) : (
                 <div className="flex flex-col gap-2">
                   {cameraEvents.map((evt) => (
-                    <div key={evt.id} className="vms-drawer-item">
+                    <div
+                      key={evt.id}
+                      className="vms-drawer-item"
+                      title={evt.snapshot_path ? 'Phóng to ảnh' : 'Xem video lúc này'}
+                      onClick={() => (evt.snapshot_path ? setZoomEvent(evt) : openPlayback(evt))}
+                    >
                       <div className="vms-drawer-thumb">
                         {evt.snapshot_path ? (
                           <img
@@ -470,6 +482,15 @@ export default function CameraView() {
           </div>
         </aside>
       </div>
+
+      {zoomEvent && (
+        <ImageZoomModal
+          src={getMediaUrl(`snapshots/${zoomEvent.snapshot_path}`)}
+          title={zoomEvent.label}
+          onClose={() => setZoomEvent(null)}
+          onPlayback={() => openPlayback(zoomEvent)}
+        />
+      )}
     </div>
   );
 }

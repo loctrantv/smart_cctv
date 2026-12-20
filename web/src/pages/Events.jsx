@@ -30,6 +30,7 @@ import {
   List,
   Download,
   ExternalLink,
+  PlayCircle,
   Search,
   Image as ImageIcon,
   Camera,
@@ -767,7 +768,7 @@ export default function Events() {
   );
 }
 
-export function ImageZoomModal({ src, title, onClose }) {
+export function ImageZoomModal({ src, title, onClose, onPlayback }) {
   return (
     <div
       className="modal-overlay"
@@ -803,6 +804,11 @@ export function ImageZoomModal({ src, title, onClose }) {
             gap: 8,
           }}
         >
+          {onPlayback && (
+            <button type="button" onClick={onPlayback} className="btn btn-primary btn-sm">
+              <PlayCircle size={14} /> Xem video lúc này
+            </button>
+          )}
           <a
             href={src}
             download={`event_snapshot_${Date.now()}.jpg`}

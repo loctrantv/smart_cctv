@@ -97,11 +97,30 @@ function LazyThumb({ src, alt, width = 68, height = 42 }) {
   );
 }
 
+const parseUTCDate = (str) => {
+  if (!str) return new Date();
+  const iso = str.includes('Z') || str.includes('+') ? str : str.replace(' ', 'T') + 'Z';
+  return new Date(iso);
+};
+
+/** Moment (ms) to open, from `?at=<event timestamp>`; null = none */
+const getRequestedMoment = () => {
+  const at = new URLSearchParams(window.location.search).get('at');
+  const ms = at ? parseUTCDate(at).getTime() : NaN;
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/** Day shown on the timeline, which is always in Vietnam time (UTC+7) */
+const timelineDateOf = (ms) => new Date(ms + 7 * 3600000).toISOString().slice(0, 10);
+
 export default function Playback() {
   const { confirmDialog, showToast } = useTechDialog();
   const [cameras, setCameras] = useState([]);
   const [selectedCamera, setSelectedCamera] = useState(null);
-  const [selectedDate, setSelectedDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const requestedMomentRef = useRef(getRequestedMoment());
+  const [selectedDate, setSelectedDate] = useState(() =>
+    timelineDateOf(requestedMomentRef.current ?? Date.now())
+  );
   const [timeline, setTimeline] = useState({ recordings: [], events: [] });
   const [currentRecording, setCurrentRecording] = useState(null);
   const [playingCameraId, setPlayingCameraId] = useState(null); // camera that owns currentRecording
@@ -247,12 +266,6 @@ export default function Playback() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const parseUTCDate = (str) => {
-    if (!str) return new Date();
-    const iso = str.includes('Z') || str.includes('+') ? str : str.replace(' ', 'T') + 'Z';
-    return new Date(iso);
-  };
-
   const [visibleRange, setVisibleRange] = useState([0, 1]);
 
   const timelineDayBounds = useMemo(() => {
@@ -358,6 +371,24 @@ export default function Playback() {
     },
     [speed, currentRecording, selectedCamera, isMuted, volume, applySeekToPrimary]
   );
+
+  // Opened from an event: play the recording of that moment, from shortly before it
+  useEffect(() => {
+    const moment = requestedMomentRef.current;
+    if (moment === null || !timeline.date) return; // `date` is missing until the timeline is loaded
+    requestedMomentRef.current = null;
+    const rec = timeline.recordings.find((r) => {
+      const start = parseUTCDate(r.start_time).getTime();
+      const end = r.end_time ? parseUTCDate(r.end_time).getTime() : Infinity;
+      return moment >= start - 2000 && moment <= end;
+    });
+    if (rec) {
+      const offset = (moment - parseUTCDate(rec.start_time).getTime()) / 1000;
+      playRecording(rec, Math.max(0, offset - 3));
+    } else {
+      showToast('Không có video nào được ghi vào lúc xảy ra sự kiện này', 'warning');
+    }
+  }, [timeline, playRecording, showToast]);
 
   // Seamless auto-advance to next segment when current segment ends
   const handleVideoEnded = () => {

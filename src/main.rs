@@ -7,9 +7,10 @@ mod security;
 mod services;
 mod ws;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::{
@@ -32,8 +33,8 @@ use crate::{
     db::Database,
     security::resolve_safe_path,
     services::{
-        detection::DetectionEngine, go2rtc::Go2RtcClient, recording::RecordingManager,
-        storage::StorageManager,
+        detection::DetectionEngine, go2rtc::Go2RtcClient, play_index::PlayIndex,
+        recording::RecordingManager, storage::StorageManager,
     },
     ws::{ws_handler, WsHub},
 };
@@ -47,6 +48,8 @@ pub struct AppState {
     pub detection_engine: DetectionEngine,
     pub storage_mgr: StorageManager,
     pub rate_limiter: LoginRateLimiter,
+    /// Indexes of files that are still being recorded, by viewing, with the time of last use
+    pub live_indexes: Mutex<HashMap<String, (Instant, Option<Arc<PlayIndex>>)>>,
     pub start_instant: Instant,
 }
 
@@ -160,6 +163,7 @@ async fn main() {
         detection_engine: detection_engine.clone(),
         storage_mgr: storage_mgr.clone(),
         rate_limiter: LoginRateLimiter::default(),
+        live_indexes: Mutex::new(HashMap::new()),
         start_instant: Instant::now(),
     });
 

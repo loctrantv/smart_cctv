@@ -79,8 +79,9 @@ export const getRecordingDates = (cameraId) =>
 export const deleteRecording = (id) => api.delete(`/recordings/${id}`).then((r) => r.data);
 export const getRecordingStreamUrl = (id) => {
   const token = localStorage.getItem('smart_cctv_token');
-  const query = token ? `?token=${encodeURIComponent(token)}` : '';
-  return `${API_BASE}/recordings/${id}/stream${query}`;
+  const auth = token ? `&token=${encodeURIComponent(token)}` : '';
+  // `v` is new each time, so that reopening an unfinished recording shows its latest part
+  return `${API_BASE}/recordings/${id}/stream?v=${Date.now()}${auth}`;
 };
 
 // Events
