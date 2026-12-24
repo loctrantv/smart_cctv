@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::ai::{
     alpr::AlprEngine, audio_ai::classify_audio_signature, face::FaceEngine,
-    model_manager::ModelManager, motion_gate::MotionGate, parking::ParkedVehicles, tasks::AiTasks,
+    model_manager::ModelManager, motion_gate::MotionGate, parking::{StillObjects, Stillness}, tasks::AiTasks,
     tracker::MultiCameraTracker, yolo::{LensLayout, YoloDetector},
     zone_motion::{MotionBox, Sensitivity, ZoneMotion},
 };
@@ -95,9 +95,11 @@ struct VisionState {
     last_broadcast: Option<Instant>,
     last_identify: Option<Instant>,
     zone_motion: ZoneMotion,
-    parking: ParkedVehicles,
+    still_objects: StillObjects,
     last_events: LastEvents,
     had_raw_motion: bool,
+    /// When the frame being analysed arrived
+    frame_at: Option<Instant>,
 }
 
 enum ActiveReader {
@@ -850,9 +852,12 @@ impl DetectionEngine {
                                 _ = tokio::time::sleep_until(refresh_at) => break,
                                 Ok(()) = jpeg_reader.frames.changed() => {}
                             }
-                            let Some(jpeg) = jpeg_reader.frames.borrow_and_update().clone() else {
+                            let Some((jpeg, received_at)) =
+                                jpeg_reader.frames.borrow_and_update().clone()
+                            else {
                                 continue;
                             };
+                            state.frame_at = Some(received_at);
                             if !logged_first_frame {
                                 logged_first_frame = true;
                                 let size = image::ImageReader::new(std::io::Cursor::new(&**jpeg))
@@ -1003,16 +1008,16 @@ impl DetectionEngine {
         camera: &CameraRow,
         frame: Arc<RawGrayFrame>,
         urls: &[String],
-        state: VisionState,
+        mut state: VisionState,
     ) -> VisionState {
+        state.frame_at = Some(frame.received_at);
         let last_events = state.last_events;
-        let engine = self.clone();
         let cam = camera.clone();
         let min_seconds = self
             .db
-            .get_setting("detection.motion_min_seconds", "0.5")
+            .get_setting("detection.motion_min_seconds", "1")
             .parse::<f32>()
-            .unwrap_or(0.5)
+            .unwrap_or(1.0)
             .clamp(0.0, 10.0);
 
         let res = tokio::task::spawn_blocking(move || {
@@ -1122,40 +1127,37 @@ impl DetectionEngine {
         let conf = 0.55 + largest.strength * 0.4;
         let meta = json!({ "lens": lens, "track_id": largest.track_id }).to_string();
 
-        // Capture full-res evidence JPEG on-demand (zero CPU cost during idle tracking!)
-        let snap_bytes = capture_snapshot_jpeg(urls, camera.rotation).await;
-        let cam_clone = camera.clone();
-        let motion_boxes = motion.clone();
-        let rel_snap = tokio::task::spawn_blocking(move || {
-            let bytes = snap_bytes?;
-            let mut img = image::load_from_memory(&bytes).ok()?.into_rgb8();
-            for m in &motion_boxes {
-                draw_ai_bounding_box(&mut img, m.x, m.y, m.w, m.h, [255, 170, 0]);
-            }
-            let cam_snap_dir = engine.snapshots_path.join(&cam_clone.id);
-            let _ = fs::create_dir_all(&cam_snap_dir);
-            let snap_name = format!("snap_{}.jpg", crate::auth::now_ms());
-            let snap_full_path = cam_snap_dir.join(&snap_name);
-            if img.save(&snap_full_path).is_err() {
-                return None;
-            }
-            cleanup_camera_snapshots(&cam_snap_dir, 150);
-            Some(format!("{}/{}", cam_clone.id, snap_name))
-        })
-        .await
-        .ok()
-        .flatten();
-
-        self.record_event(
-            camera,
-            "motion",
-            &label,
-            conf,
-            rel_snap.as_deref(),
-            None,
-            (largest.x, largest.y, largest.w, largest.h),
-            &meta,
-        );
+        // Opening the full-resolution stream takes seconds, during which tracking must go on. By then
+        // the object is somewhere else, so its box is not drawn on that picture.
+        let (engine, cam, urls) = (self.clone(), camera.clone(), urls.to_vec());
+        tokio::spawn(async move {
+            let rel_snap = match capture_snapshot_jpeg(&urls, cam.rotation).await {
+                Some(bytes) => {
+                    let (dir, id) = (engine.snapshots_path.join(&cam.id), cam.id.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let _ = fs::create_dir_all(&dir);
+                        let snap_name = format!("snap_{}.jpg", crate::auth::now_ms());
+                        fs::write(dir.join(&snap_name), &bytes).ok()?;
+                        cleanup_camera_snapshots(&dir, 150);
+                        Some(format!("{}/{}", id, snap_name))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                None => None,
+            };
+            engine.record_event(
+                &cam,
+                "motion",
+                &label,
+                conf,
+                rel_snap.as_deref(),
+                None,
+                (largest.x, largest.y, largest.w, largest.h),
+                &meta,
+            );
+        });
 
         state
     }
@@ -1334,6 +1336,8 @@ impl DetectionEngine {
             "type": "ai_detections",
             "camera_id": camera.id,
             "timestamp": crate::auth::now_ms(),
+            // How old the picture is that the boxes belong to: the player shows them with it
+            "age_ms": state.frame_at.map_or(0, |t| t.elapsed().as_millis() as u64),
             "boxes": boxes
         }));
     }
@@ -1395,7 +1399,14 @@ impl DetectionEngine {
             let mut identified = false;
 
             let lens_ids: Vec<u8> = plan.lenses.iter().map(|&l| plan.layout.lens_id(l)).collect();
-            state.parking.update(&detections, &lens_ids, Instant::now());
+            let now = Instant::now();
+            let gate = &state.gate;
+            let stillness = state.still_objects.update(
+                &detections,
+                &lens_ids,
+                |object, within| gate.moved_in(object, within, now),
+                now,
+            );
 
             // Evaluate ByteTrack Tripwire Line Crossing & Zone Intrusion / Loitering
             if tripwire_enabled && (!tripwires.is_empty() || !zones.is_empty()) {
@@ -1406,17 +1417,20 @@ impl DetectionEngine {
                     &tripwires,
                 );
                 for rule in rule_alerts {
-                    // Of a parked vehicle only the first loitering alert is news
-                    let parked = detections.iter().find(|d| {
+                    // Of a still object only the first loitering alert is news
+                    let source = detections.iter().zip(&stillness).find(|(d, _)| {
                         (d.x, d.y, d.w, d.h) == (rule.bbox_x, rule.bbox_y, rule.bbox_w, rule.bbox_h)
-                            && state.parking.is_parked(d)
                     });
-                    if let Some(vehicle) = parked {
-                        if rule.event_type != "intrusion"
-                            || !state.parking.report_loitering(vehicle)
-                        {
-                            continue;
+                    let is_news = match source {
+                        Some((_, Stillness::OnVehicle)) => false,
+                        Some((object, Stillness::Still)) => {
+                            rule.event_type == "intrusion"
+                                && state.still_objects.report_loitering(object)
                         }
+                        _ => true,
+                    };
+                    if !is_news {
+                        continue;
                     }
                     triggered_events.push((
                         rule.event_type,
@@ -1438,9 +1452,12 @@ impl DetectionEngine {
             };
             let face_threshold = self.face_engine.recommended_threshold();
 
-            for det in &detections {
+            for (det, still) in detections.iter().zip(&stillness) {
+                if *still == Stillness::OnVehicle {
+                    continue;
+                }
                 // Still shown on the live video, but no event and no reason to keep recording
-                let parked = state.parking.is_parked(det);
+                let still = *still == Stillness::Still;
                 let foot_in = is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.85, &zones);
                 let center_in =
                     is_inside_zones(det.x + det.w * 0.5, det.y + det.h * 0.5, &zones);
@@ -1490,14 +1507,16 @@ impl DetectionEngine {
                         box_label = face_match.name.clone();
                         box_conf = face_match.similarity as f64;
 
-                        triggered_events.push((
-                            "face".to_string(),
-                            face_match.name.clone(),
-                            face_match.similarity as f64,
-                            Some(face_match.face_id),
-                            (det.x, det.y, det.w, det.h),
-                            json!({ "lens": det.lens }).to_string(),
-                        ));
+                        if !still {
+                            triggered_events.push((
+                                "face".to_string(),
+                                face_match.name.clone(),
+                                face_match.similarity as f64,
+                                Some(face_match.face_id),
+                                (det.x, det.y, det.w, det.h),
+                                json!({ "lens": det.lens }).to_string(),
+                            ));
+                        }
                     }
                 }
 
@@ -1521,7 +1540,7 @@ impl DetectionEngine {
                             "h": plate.h,
                             "lens": det.lens
                         }));
-                        if !parked {
+                        if !still {
                             triggered_events.push((
                                 "plate".to_string(),
                                 plate.plate_number.clone(),
@@ -1545,7 +1564,7 @@ impl DetectionEngine {
                     "lens": det.lens
                 }));
 
-                if box_type != "face" && !parked {
+                if box_type != "face" && !still {
                     let lens_label = if det.lens == 1 {
                         format!("{} (Mắt 1)", det.label)
                     } else if det.lens == 2 {
@@ -2020,6 +2039,7 @@ mod tests {
             w,
             h,
             strength: 1.0,
+            track_id: 1,
         };
         assert!(is_motion_of(&motion(0.12, 0.52, 0.1, 0.1), &car));
         assert!(is_motion_of(&motion(0.08, 0.5, 0.2, 0.2), &car), "trailing");

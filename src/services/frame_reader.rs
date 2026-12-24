@@ -1,6 +1,6 @@
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -9,7 +9,8 @@ use tokio::task::JoinHandle;
 
 use crate::ws::WsHub;
 
-type Frame = Option<Arc<Vec<u8>>>;
+/// A JPEG picture and when it arrived
+type Frame = Option<(Arc<Vec<u8>>, Instant)>;
 
 /// From this interval on, decoding keyframes only is enough and costs a fraction of the CPU
 const KEYFRAME_ONLY_FROM_MS: u64 = 2000;
@@ -148,7 +149,9 @@ async fn read_until_exit(
     // Some cameras flag their stream as rotated. Browsers ignore that flag, so the AI must too:
     // FFmpeg would otherwise turn the picture before the camera's configured rotation is applied.
     cmd.arg("-noautorotate");
-    cmd.args(["-rtsp_transport", "tcp", "-i", url, "-an", "-vf"])
+    // By default FFmpeg starts a thread per CPU core and each holds back a frame, which makes the
+    // pictures (and thus the boxes on the live video) seconds late on machines with many cores
+    cmd.args(["-threads", "2", "-rtsp_transport", "tcp", "-i", url, "-an", "-threads", "1", "-vf"])
         .arg(format!("fps=1000/{},{}", interval_ms, match_main_filter(main_ratio, rotation)))
         .args([
             "-c:v",
@@ -205,7 +208,7 @@ async fn read_until_exit(
                 while let Some(jpeg) = splitter.next_frame() {
                     got_frames = true;
                     last_frame_at = tokio::time::Instant::now();
-                    if tx.send(Some(Arc::new(jpeg))).is_err() {
+                    if tx.send(Some((Arc::new(jpeg), Instant::now()))).is_err() {
                         return (got_frames, String::new());
                     }
                 }

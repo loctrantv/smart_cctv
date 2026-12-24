@@ -17,6 +17,8 @@ import {
 import { resolveStreamUrl } from '../utils/api';
 import { captureRotatedFrame, getDisplayRatio } from '../utils/cameraView';
 import { useApp } from '../App';
+import { useBoxTimeline } from '../hooks/useBoxTimeline';
+import LiveAiBoxes from './LiveAiBoxes';
 
 /**
  * VMS-grade VideoPlayer component with built-in support for Dual-Lens (8:9 stacked 2x16:9) cameras.
@@ -70,7 +72,14 @@ export default function VideoPlayer({
     dualOrientation: 'vertical', // 'vertical' (8:9) | 'horizontal' (32:9)
   });
   const [showAiBoxes, setShowAiBoxes] = useState(true);
-  const [liveBoxes, setLiveBoxes] = useState([]);
+  const boxesNow = useBoxTimeline({
+    ws,
+    cameraId,
+    enabled: showAiBoxes,
+    videoRef,
+    pcRef,
+    hlsRef,
+  });
   const [hudVisible, setHudVisible] = useState(true);
   const hudTimerRef = useRef(null);
   const lastMoveRef = useRef(0);
@@ -104,51 +113,6 @@ export default function VideoPlayer({
       revealHud();
     }
   };
-
-  // Subscribe to real-time WebSocket AI bounding boxes (`ai_detections` and `detection_event`)
-  useEffect(() => {
-    if (!ws) return;
-    let clearTimer = null;
-
-    const scheduleClear = () => {
-      if (clearTimer) clearTimeout(clearTimer);
-      clearTimer = setTimeout(() => setLiveBoxes([]), 4500);
-    };
-
-    const unsub1 = ws.on('ai_detections', (payload) => {
-      if (cameraId && payload.camera_id !== cameraId) return;
-      if (Array.isArray(payload.boxes)) {
-        setLiveBoxes(payload.boxes);
-        scheduleClear();
-      }
-    });
-
-    const unsub2 = ws.on('detection_event', (payload) => {
-      const evt = payload?.event;
-      if (!evt) return;
-      if (cameraId && evt.camera_id !== cameraId) return;
-      if (evt.bbox_w > 0.01 && evt.bbox_h > 0.01) {
-        setLiveBoxes([
-          {
-            type: evt.type,
-            label: evt.label,
-            confidence: evt.confidence,
-            x: evt.bbox_x,
-            y: evt.bbox_y,
-            w: evt.bbox_w,
-            h: evt.bbox_h,
-          },
-        ]);
-        scheduleClear();
-      }
-    });
-
-    return () => {
-      if (clearTimer) clearTimeout(clearTimer);
-      unsub1();
-      unsub2();
-    };
-  }, [ws, cameraId]);
 
   // Uncontrolled or controlled lensMode
   const [internalLensMode, setInternalLensMode] = useState(defaultLensMode);
@@ -624,52 +588,8 @@ export default function VideoPlayer({
       ? `scale(${zoom}) translate(${pan.x / zoom}px, ${pan.y / zoom}px)`
       : undefined;
 
-  const renderLiveAiBoxes = (targetView) => {
-    if (!showAiBoxes || !liveBoxes || liveBoxes.length === 0) return null;
-    // targetView: 'stacked' / 'single' (full 0..1 Y), 'top' (0..0.5 Y mapped to 0..1), 'bottom' (0.5..1.0 Y mapped to 0..1)
-    return liveBoxes
-      .map((b, idx) => {
-        if (!b || !b.w || !b.h) return null;
-        let rx = b.x;
-        let ry = b.y;
-        let rw = b.w;
-        let rh = b.h;
-
-        if (targetView === 'top') {
-          if (b.y + b.h * 0.5 > 0.52) return null; // Belongs to bottom lens
-          ry = b.y * 2;
-          rh = b.h * 2;
-        } else if (targetView === 'bottom') {
-          if (b.y + b.h * 0.5 < 0.48) return null; // Belongs to top lens
-          ry = (b.y - 0.5) * 2;
-          rh = b.h * 2;
-        }
-
-        const pctX = Math.max(0, Math.min(98, rx * 100));
-        const pctY = Math.max(0, Math.min(98, ry * 100));
-        const pctW = Math.max(2, Math.min(100 - pctX, rw * 100));
-        const pctH = Math.max(2, Math.min(100 - pctY, rh * 100));
-
-        return (
-          <div
-            key={b.track_id ? `${b.type || 'motion'}-${b.track_id}` : idx}
-            className={`vms-live-ai-box type-${b.type || 'person'}`}
-            style={{
-              left: `${pctX}%`,
-              top: `${pctY}%`,
-              width: `${pctW}%`,
-              height: `${pctH}%`,
-            }}
-          >
-            <span className="vms-live-ai-label">
-              {b.label || b.type}{' '}
-              {b.confidence ? `${Math.round(b.confidence * 100)}%` : ''}
-            </span>
-          </div>
-        );
-      })
-      .filter(Boolean);
-  };
+  const renderLiveAiBoxes = (view) =>
+    showAiBoxes ? <LiveAiBoxes boxesNow={boxesNow} view={view} /> : null;
 
   return (
     <div

@@ -1,6 +1,6 @@
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -17,6 +17,7 @@ pub struct RawGrayFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    pub received_at: Instant,
 }
 
 type LumaSlot = Option<Arc<RawGrayFrame>>;
@@ -227,7 +228,8 @@ async fn read_luma_until_exit(
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-noautorotate"])
-        .args(["-rtsp_transport", "tcp", "-i", url, "-an", "-vf", &vf])
+        // More decoder threads would each hold back a frame
+        .args(["-threads", "2", "-rtsp_transport", "tcp", "-i", url, "-an", "-vf", &vf])
         .args(["-pix_fmt", "gray", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -270,6 +272,7 @@ async fn read_luma_until_exit(
                     width: tw,
                     height: th,
                     data: buf,
+                    received_at: Instant::now(),
                 });
                 if tx.send(Some(frame)).is_err() {
                     return (got_frames, String::new());

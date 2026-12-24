@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use image::{DynamicImage, GenericImageView};
@@ -26,10 +27,30 @@ const MAX_BOXES: usize = 5;
 const MAX_STEP: f32 = 0.25;
 /// Share of the frames an object has to be seen in for its movement to be continuous
 const MIN_PRESENCE: f32 = 0.65;
-/// Minimum trajectory straightness (max_disp / path_len) to reject oscillating leaves/branches
-const MIN_STRAIGHTNESS: f32 = 0.42;
-/// Minimum net displacement as a share of the analysed frame's longest side
-const MIN_DISPLACEMENT_RATIO: f32 = 0.025;
+/// An object moves for as long as it gets ahead within this time. Judged anew in every frame, so
+/// that something that only sways is not reported on and on.
+const TRAIL: Duration = Duration::from_secs(3);
+/// Distance in time of the remembered positions; closer ones mostly show the jitter of the outline
+const TRAIL_STEP: Duration = Duration::from_millis(200);
+/// Net distance / travelled distance within the trail
+const MIN_STRAIGHTNESS: f32 = 0.5;
+/// Net distance within the trail, as a share of the object's own size. Branches and bushes shift by
+/// less, since their whole outline changes while they stay where they are.
+const MIN_OWN_SIZES: f32 = 0.35;
+/// An object that pauses is still reported this long
+const PAUSE: Duration = Duration::from_millis(1000);
+/// After turning back this often in a small area, an object is swaying there...
+const SWAY_TURNS: u32 = 3;
+/// ...small being this share of the analysed picture...
+const SWAY_MAX_EXTENT: f32 = 0.25;
+/// ...and that place is ignored for this long after it last swayed
+const SWAY_MEMORY: Duration = Duration::from_secs(5 * 60);
+/// Light on a surface keeps the surface's texture. From this correlation of the texture with the
+/// background on, a changed area is a headlight beam or a shadow and not an object.
+const LIGHT_CORRELATION: f32 = 0.8;
+/// Texture (mean squared brightness step) and size needed to tell
+const LIGHT_MIN_TEXTURE: f32 = 6.0;
+const LIGHT_MIN_AREA: usize = 60;
 /// Proximity merge margin (in analysed pixels) to unify split head/torso/legs blobs of one subject
 const MERGE_MARGIN_X: usize = 3;
 const MERGE_MARGIN_Y: usize = 6;
@@ -42,21 +63,24 @@ pub struct Sensitivity {
     noise_factor: f32,
     /// Minimum changed pixels of one object
     min_area: usize,
+    /// Minimum net movement as a share of the analysed picture's longest side
+    min_travel: f32,
     /// How long the same object has to keep moving before it is reported
     min_duration: Duration,
 }
 
 impl Sensitivity {
     pub fn parse(level: &str, min_seconds: f32) -> Self {
-        let (min_diff, noise_factor, min_area) = match level {
-            "low" => (22.0, 4.5, 40),
-            "high" => (8.0, 3.2, 6),
-            _ => (14.0, 3.8, 16),
+        let (min_diff, noise_factor, min_area, min_travel) = match level {
+            "low" => (22.0, 4.5, 40, 0.08),
+            "high" => (8.0, 3.2, 6, 0.03),
+            _ => (14.0, 3.8, 16, 0.05),
         };
         Self {
             min_diff,
             noise_factor,
             min_area,
+            min_travel,
             min_duration: Duration::from_secs_f32(min_seconds),
         }
     }
@@ -81,18 +105,105 @@ type Blob = (usize, usize, usize, usize, usize);
 /// Constant-velocity tracked motion candidate with trajectory validation
 struct Track {
     id: u64,
-    origin: (f32, f32),
+    /// Recent positions, oldest first
+    trail: VecDeque<(Instant, (f32, f32))>,
+    /// Everything it covered so far: x1, y1, x2, y2
+    extent: (f32, f32, f32, f32),
+    /// Last turning point, direction since then, and number of turns
+    turned_at: (f32, f32),
+    heading: Option<(f32, f32)>,
+    turns: u32,
     center: (f32, f32),
     vel: (f32, f32),
     area_ema: f32,
-    path_len: f32,
-    max_disp: f32,
     since: Instant,
     seen_at: Instant,
     /// Frame number at `since`, and in how many frames it was seen from then on
     first_frame: u64,
     frames: u64,
-    confirmed: bool,
+    /// When it last was seen getting ahead
+    moving_at: Option<Instant>,
+}
+
+impl Track {
+    fn new(id: u64, blob: Blob, frame: u64, now: Instant) -> Self {
+        let center = center_of(&blob);
+        Self {
+            id,
+            trail: VecDeque::from([(now, center)]),
+            extent: extent_of(&blob),
+            turned_at: center,
+            heading: None,
+            turns: 0,
+            center,
+            vel: (0.0, 0.0),
+            area_ema: blob.4 as f32,
+            since: now,
+            seen_at: now,
+            first_frame: frame,
+            frames: 1,
+            moving_at: None,
+        }
+    }
+
+    fn remember(&mut self, blob: &Blob, window: Duration, min_travel: f32, now: Instant) {
+        let (e, b) = (self.extent, extent_of(blob));
+        self.extent = (e.0.min(b.0), e.1.min(b.1), e.2.max(b.2), e.3.max(b.3));
+        if self
+            .trail
+            .back()
+            .map_or(true, |(t, _)| now.duration_since(*t) >= TRAIL_STEP)
+        {
+            self.trail.push_back((now, self.center));
+        }
+        while self.trail.len() > 2 && now.duration_since(self.trail[0].0) > window {
+            self.trail.pop_front();
+        }
+
+        // Count how often it goes back where it came from
+        let step = (self.center.0 - self.turned_at.0, self.center.1 - self.turned_at.1);
+        let length = step.0.hypot(step.1);
+        if length >= min_travel * 0.5 {
+            let direction = (step.0 / length, step.1 / length);
+            if let Some(h) = self.heading {
+                if h.0 * direction.0 + h.1 * direction.1 < -0.5 {
+                    self.turns += 1;
+                }
+            }
+            self.heading = Some(direction);
+            self.turned_at = self.center;
+        }
+    }
+
+    /// Whether it got ahead by `min_travel` within the trail, more or less straight
+    fn gets_ahead(&self, min_travel: f32) -> bool {
+        let distance = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let mut previous = self.center;
+        let mut path = 0.0;
+        self.trail.iter().rev().any(|&(_, position)| {
+            path += distance(previous, position);
+            previous = position;
+            let net = distance(self.center, position);
+            net >= min_travel && net >= path * MIN_STRAIGHTNESS
+        })
+    }
+}
+
+fn center_of(b: &Blob) -> (f32, f32) {
+    ((b.0 + b.2) as f32 * 0.5, (b.1 + b.3) as f32 * 0.5)
+}
+
+/// Whether `inner` lies within `outer`, give or take a few pixels
+fn contains(outer: &(f32, f32, f32, f32), inner: &(f32, f32, f32, f32)) -> bool {
+    const SLACK: f32 = 4.0;
+    inner.0 >= outer.0 - SLACK
+        && inner.1 >= outer.1 - SLACK
+        && inner.2 <= outer.2 + SLACK
+        && inner.3 <= outer.3 + SLACK
+}
+
+fn extent_of(b: &Blob) -> (f32, f32, f32, f32) {
+    (b.0 as f32, b.1 as f32, b.2 as f32, b.3 as f32)
 }
 
 /// Pro zero-AI realtime motion detector & object trajectory tracker.
@@ -103,8 +214,9 @@ struct Track {
 /// 3. Selective dual-rate adaptive background + per-pixel noise floor (no ghosting)
 /// 4. 3x3 neighbor-density morphological denoise (removes rain/sensor grain)
 /// 5. Two-Pass Union-Find Connected Component Labeling + vertical-aware blob merging
-/// 6. Constant-velocity (alpha-beta) multi-object tracker with net-displacement &
-///    trajectory-straightness filtering (rejects swaying trees/shadows/flashes)
+/// 6. Rejection of headlight beams and shadows, which keep the texture of the background
+/// 7. Constant-velocity (alpha-beta) multi-object tracker that only reports objects while they get
+///    ahead, and remembers the places where something sways
 #[derive(Default)]
 pub struct ZoneMotion {
     /// Zones & frame size the buffers below were built for
@@ -128,6 +240,8 @@ pub struct ZoneMotion {
     updated_at: Option<Instant>,
     warm_until: Option<Instant>,
     tracks: Vec<Track>,
+    /// Areas where something sways, and when it last did
+    swaying: Vec<((f32, f32, f32, f32), Instant)>,
     next_track_id: u64,
     frame: u64,
 }
@@ -419,7 +533,7 @@ impl ZoneMotion {
         density_denoise(&self.foreground, &mut self.denoised, w, h, min_neighbors);
 
         // 4. Two-Pass Union-Find Connected Component Labeling + Vertical-Aware Blob Merge
-        let blobs = extract_blobs_ccl(
+        let mut blobs = extract_blobs_ccl(
             &self.denoised,
             &mut self.labels,
             &mut self.parent,
@@ -428,22 +542,56 @@ impl ZoneMotion {
             sensitivity.min_area,
         );
 
-        // 5. Constant-Velocity Trajectory Tracker (confirms only truly moving objects)
-        self.track_and_confirm(blobs, sensitivity.min_duration, gap, now)
+        // 5. Headlights and shadows
+        blobs.retain(|b| !self.is_only_light(b));
+
+        // 6. Constant-Velocity Trajectory Tracker (confirms only truly moving objects)
+        self.track_and_confirm(blobs, sensitivity, gap, now)
+    }
+
+    /// Whether the changed pixels still show the texture of the background, only brighter or darker
+    fn is_only_light(&self, &(x1, y1, x2, y2, area): &Blob) -> bool {
+        if area < LIGHT_MIN_AREA {
+            return false;
+        }
+        let w = self.size.0;
+        let (mut cross, mut own, mut behind, mut n) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+        for y in y1..y2 {
+            for x in x1..x2 {
+                let i = y * w + x;
+                if self.denoised[i] == 0 {
+                    continue;
+                }
+                for j in [i + 1, i + w] {
+                    if self.denoised[j] == 0 {
+                        continue;
+                    }
+                    let a = self.blur_out[j] - self.blur_out[i];
+                    let b = self.background[j] - self.background[i];
+                    cross += a * b;
+                    own += a * a;
+                    behind += b * b;
+                    n += 1;
+                }
+            }
+        }
+        n as usize >= LIGHT_MIN_AREA
+            && behind >= n as f32 * LIGHT_MIN_TEXTURE
+            && cross >= LIGHT_CORRELATION * (own * behind).sqrt()
     }
 
     /// Constant-velocity (alpha-beta) multi-object tracker.
-    /// Confirms an object only when it persists continuously AND genuinely translates away
-    /// from its origin along a coherent trajectory (rejecting swaying trees/leaves/flashes).
+    /// Reports an object only while it persists continuously AND genuinely gets ahead along a
+    /// coherent trajectory (rejecting swaying trees/leaves/flashes).
     fn track_and_confirm(
         &mut self,
         blobs: Vec<Blob>,
-        min_duration: Duration,
+        sensitivity: Sensitivity,
         gap: Duration,
         now: Instant,
     ) -> Vec<(Blob, u64)> {
         self.frame += 1;
-        let dt = gap.as_secs_f32().max(0.001);
+        let min_duration = sensitivity.min_duration;
         let patience = Duration::from_millis(1200).max(gap * 2);
         self.tracks
             .retain(|t| now.duration_since(t.seen_at) <= patience);
@@ -451,8 +599,9 @@ impl ZoneMotion {
         let mut previous = std::mem::take(&mut self.tracks);
         let max_side = self.size.0.max(self.size.1) as f32;
         let base_reach = max_side * MAX_STEP;
-        // Minimum net displacement in analysed pixels to prove real movement (not swaying in place)
-        let min_displacement = (max_side * MIN_DISPLACEMENT_RATIO).max(3.5);
+        let window = TRAIL.max(gap.mul_f32(2.5));
+        self.swaying
+            .retain(|(_, at)| now.duration_since(*at) < SWAY_MEMORY);
         // At high FPS (>= 4 FPS), require at least 3 hits; at low FPS (~2 FPS), 2 hits
         let min_hits: u64 = if gap <= Duration::from_millis(260) {
             3
@@ -466,7 +615,11 @@ impl ZoneMotion {
             let (x1, y1, x2, y2, area) = blob;
             let bw = (x2 - x1 + 1) as f32;
             let bh = (y2 - y1 + 1) as f32;
-            let center = ((x1 + x2) as f32 * 0.5, (y1 + y2) as f32 * 0.5);
+            let center = center_of(&blob);
+            // Net movement in analysed pixels that proves that it is not just swaying in place
+            let min_travel = (max_side * sensitivity.min_travel)
+                .max(bw.max(bh).min(max_side * 0.4) * MIN_OWN_SIZES)
+                .max(3.5);
             let blob_area = area as f32;
             let reach = base_reach.max(bw.max(bh) * 1.4);
 
@@ -499,7 +652,6 @@ impl ZoneMotion {
             let mut track = if let Some(idx) = best_idx {
                 let mut old = previous.swap_remove(idx);
                 let elapsed_frames = self.frame - old.first_frame + 1;
-                let step = (center.0 - old.center.0).hypot(center.1 - old.center.1);
                 let step_dt = now.duration_since(old.seen_at).as_secs_f32().max(0.01);
 
                 // Alpha-beta constant-velocity update
@@ -513,64 +665,42 @@ impl ZoneMotion {
 
                 if (old.frames + 1) as f32 >= elapsed_frames as f32 * MIN_PRESENCE {
                     old.frames += 1;
-                    old.path_len += step;
-                    let disp = (center.0 - old.origin.0).hypot(center.1 - old.origin.1);
-                    if disp > old.max_disp {
-                        old.max_disp = disp;
-                    }
+                    old.remember(&blob, window, min_travel, now);
                 } else {
-                    // Intermittent flicker: reset trajectory counters
-                    old.origin = center;
-                    old.since = now;
-                    old.first_frame = self.frame;
-                    old.frames = 1;
-                    old.path_len = 0.0;
-                    old.max_disp = 0.0;
-                    old.confirmed = false;
+                    // Intermittent flicker: start over
+                    old = Track::new(old.id, blob, self.frame, now);
                 }
                 old
             } else {
                 let id = self.next_track_id.max(1);
                 self.next_track_id = id.wrapping_add(1).max(1);
-                Track {
-                    id,
-                    origin: center,
-                    center,
-                    vel: (0.0, 0.0),
-                    area_ema: blob_area,
-                    path_len: 0.0,
-                    max_disp: 0.0,
-                    since: now,
-                    seen_at: now,
-                    first_frame: self.frame,
-                    frames: 1,
-                    confirmed: false,
-                }
+                Track::new(id, blob, self.frame, now)
             };
 
             let enough_frames =
                 track.frames >= min_hits || (min_duration.is_zero() && gap > Duration::from_secs(1));
             let enough_time = now.duration_since(track.since) >= min_duration;
-            let straightness = if track.path_len > 0.5 {
-                track.max_disp / track.path_len
-            } else {
-                0.0
-            };
-            // Genuine translation check: moved meaningfully away from origin AND not oscillating in place
-            let truly_moving =
-                track.max_disp >= min_displacement && straightness >= MIN_STRAIGHTNESS;
+            if track.gets_ahead(min_travel) {
+                track.moving_at = Some(now);
+            }
+            let moving = track
+                .moving_at
+                .is_some_and(|t| now.duration_since(t) <= PAUSE.max(gap));
 
-            if !track.confirmed && enough_frames && enough_time && truly_moving {
-                track.confirmed = true;
-            } else if track.confirmed && dt > 0.0 {
-                // Keep confirmed while actively moving; if oscillating heavily later, drop confirmation
-                let recent_speed = track.vel.0.hypot(track.vel.1);
-                if recent_speed < 0.5 && straightness < MIN_STRAIGHTNESS * 0.75 {
-                    track.confirmed = false;
+            let e = track.extent;
+            if track.turns >= SWAY_TURNS && (e.2 - e.0).max(e.3 - e.1) <= max_side * SWAY_MAX_EXTENT
+            {
+                match self.swaying.iter_mut().find(|(s, _)| contains(s, &e)) {
+                    Some(known) => known.1 = now,
+                    None => {
+                        self.swaying.retain(|(s, _)| !contains(&e, s));
+                        self.swaying.push((e, now));
+                    }
                 }
             }
+            let sways = self.swaying.iter().any(|(s, _)| contains(s, &e));
 
-            let is_confirmed = track.confirmed;
+            let is_confirmed = enough_frames && enough_time && moving && !sways;
             let tid = track.id;
             self.tracks.push(track);
             if is_confirmed {
@@ -976,5 +1106,97 @@ mod tests {
             "track_id should remain consistent: {:?}",
             confirmed_ids
         );
+    }
+
+    /// One minute of a night scene at 10 FPS: textured ground, infrared grain and `draw`.
+    /// Returns the seconds at which motion was reported.
+    fn night(level: &str, draw: impl Fn(f32, i32, i32, f32) -> f32) -> Vec<f32> {
+        let mut motion = ZoneMotion::default();
+        let t0 = Instant::now();
+        let (w, h) = (320i32, 180i32);
+        let mut seed = 12345u32;
+        let mut reported = Vec::new();
+        for frame in 0..600u32 {
+            let t = frame as f32 / 10.0;
+            let mut buf = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let hash = ((x / 3) as u32)
+                        .wrapping_mul(73_856_093)
+                        .wrapping_add(((y / 3) as u32).wrapping_mul(19_349_663));
+                    let ground = 35.0 + ((hash ^ (hash >> 9)) % 23) as f32;
+                    let grain = (seed % 15) as f32 - 7.0;
+                    buf.push((draw(t, x, y, ground) + grain).clamp(0.0, 255.0) as u8);
+                }
+            }
+            let boxes = motion.update_raw_gray(
+                &buf,
+                w as u32,
+                h as u32,
+                &[],
+                "",
+                LensLayout::Single,
+                false,
+                Sensitivity::parse(level, 1.0),
+                t0 + Duration::from_millis(100) * frame,
+            );
+            if !boxes.is_empty() {
+                reported.push(t);
+            }
+        }
+        reported
+    }
+
+    #[test]
+    fn a_windy_night_is_not_recorded_on_and_on() {
+        for level in ["medium", "high"] {
+            assert!(night(level, |_, _, _, g| g).is_empty(), "{level}: grain");
+
+            // A branch 14 x 40 pixels that swings by +-10 pixels every 3 seconds
+            let branch = night(level, |t, x, y, g| {
+                let at = 150.0 + (t * std::f32::consts::TAU / 3.0).sin() * 10.0;
+                let on = (x as f32 - at).abs() < 7.0 && (60..100).contains(&y);
+                if on { 110.0 } else { g }
+            });
+            assert!(branch.iter().all(|&t| t < 15.0), "{level}: branch {branch:?}");
+
+            // Headlights sweep over the ground every 10 seconds
+            let light = night(level, |t, x, y, g| {
+                let at = (t % 10.0) * 80.0 - 60.0;
+                let d = (x as f32 - at).hypot(y as f32 - 110.0) / 45.0;
+                g * (1.0 + 1.6 * (1.0 - d * d).max(0.0))
+            });
+            assert!(light.len() < 15, "{level}: headlights {light:?}");
+        }
+    }
+
+    #[test]
+    fn people_and_cars_are_reported_at_night() {
+        for level in ["low", "medium", "high"] {
+            // Walks through the picture from second 20 to 40, 11 pixels per second
+            let walker = night(level, |t, x, y, g| {
+                let at = 40.0 + (t - 20.0) * 11.0;
+                let on = (20.0..40.0).contains(&t)
+                    && (x as f32 - at).abs() < 5.0
+                    && (70..100).contains(&y);
+                if on { 105.0 } else { g }
+            });
+            let during = walker.iter().filter(|t| (20.0..41.5).contains(*t)).count();
+            assert_eq!(during, walker.len(), "{level}: {walker:?}");
+            assert!(during > 120 && walker[0] < 24.0, "{level}: {walker:?}");
+
+            // A car crosses the picture in 3 seconds
+            let car = night(level, |t, x, y, g| {
+                let at = (t - 30.0) * 110.0;
+                let on = (30.0..33.0).contains(&t)
+                    && (x as f32 - at).abs() < 22.0
+                    && (90..112).contains(&y);
+                if on { 120.0 } else { g }
+            });
+            assert!(car.iter().any(|t| (30.0..33.5).contains(t)), "{level}: {car:?}");
+        }
     }
 }
