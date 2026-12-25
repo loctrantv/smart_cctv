@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react';
 
 // Pictures reach the AI through FFmpeg slightly later than the browser gets them
-const DECODE_MS = 200;
+const DECODE_MS = 260;
+// The overlay refreshes every 80ms and glides for 95ms, so aim at where the object will be by then
+const LEAD_MS = 130;
+// If the next result is late, keep the object moving as before for a moment
+const MAX_GUESS_MS = 600;
+const GUESS_MIN_MOVE = 0.02;
 // How long boxes stay without an update from the server
 const HOLD_MS = 4500;
 // Between results further apart, nobody knows how the object moved
@@ -11,24 +16,34 @@ const MAX_VIDEO_DELAY_MS = 2000;
 const centerDistance = (a, b) =>
   Math.hypot(a.x + a.w / 2 - b.x - b.w / 2, a.y + a.h / 2 - b.y - b.h / 2);
 
-/** Gives the boxes of the same object in successive results the same `id` */
-function linkBoxes(boxes, previous, nextId) {
-  const free = [...previous];
-  return boxes.map((box) => {
-    if (box.track_id) return { ...box, id: `${box.type}-${box.track_id}` };
-    let best = -1;
-    let bestDistance = Infinity;
-    free.forEach((old, i) => {
-      if (old.type !== box.type || (old.lens || 0) !== (box.lens || 0)) return;
+/** Gives the boxes of the same object in successive results, `seconds` apart, the same `id` */
+function linkBoxes(boxes, previous, seconds, nextId) {
+  const linked = boxes.map((box) => ({
+    ...box,
+    id: box.track_id ? `${box.type}-${box.track_id}` : null,
+  }));
+  // Slow recognition leaves an object time to get further
+  const reach = Math.min(0.4, 0.12 + 0.25 * seconds);
+  const pairs = [];
+  linked.forEach((box) => {
+    if (box.id) return;
+    previous.forEach((old) => {
+      if (old.track_id || old.type !== box.type || (old.lens || 0) !== (box.lens || 0)) return;
       const distance = centerDistance(old, box);
-      if (distance < bestDistance && distance < Math.max(0.12, old.w, box.w)) {
-        best = i;
-        bestDistance = distance;
-      }
+      if (distance < Math.max(reach, old.w, box.w)) pairs.push({ box, old, distance });
     });
-    const id = best >= 0 ? free.splice(best, 1)[0].id : nextId();
-    return { ...box, id };
   });
+  pairs.sort((a, b) => a.distance - b.distance);
+  const used = new Set();
+  pairs.forEach(({ box, old }) => {
+    if (box.id || used.has(old.id)) return;
+    box.id = old.id;
+    used.add(old.id);
+  });
+  linked.forEach((box) => {
+    if (!box.id) box.id = nextId();
+  });
+  return linked;
 }
 
 /**
@@ -40,6 +55,7 @@ function linkBoxes(boxes, previous, nextId) {
  * smoothly from one result to the next.
  */
 export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef }) {
+  const on = ws?.on;
   const entries = useRef([]);
   const lastId = useRef(0);
   const lag = useRef({ ms: 0, asked: 0 });
@@ -70,7 +86,7 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
   useEffect(() => {
     entries.current = [];
     wanted.current.delay = 0;
-    if (!ws) return undefined;
+    if (!on) return undefined;
     let lastDetections = -Infinity;
 
     const add = (boxes, age) => {
@@ -78,7 +94,8 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
       const at = now - age - DECODE_MS;
       const list = entries.current;
       const last = list[list.length - 1];
-      const linked = linkBoxes(boxes, last ? last.boxes : [], () => ++lastId.current);
+      const seconds = last ? Math.max(0, at - last.at) / 1000 : 0;
+      const linked = linkBoxes(boxes, last ? last.boxes : [], seconds, () => ++lastId.current);
       // Two messages about the same picture: the second one is more complete
       if (last && at - last.at < 40) {
         last.boxes = linked;
@@ -90,13 +107,13 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
 
       // To move smoothly towards the next result, that one has to be there in time as well
       if (last && boxes.length > 0 && at - last.at < MAX_GLIDE_MS) {
-        const needed = Math.min(MAX_VIDEO_DELAY_MS, age + DECODE_MS + (at - last.at));
+        const needed = Math.min(MAX_VIDEO_DELAY_MS, age + DECODE_MS + LEAD_MS + (at - last.at));
         // Changing the delay makes the video speed up or slow down briefly, so do it rarely
         if (needed > wanted.current.delay) wanted.current.delay = Math.ceil(needed / 250) * 250;
       }
     };
 
-    const offDetections = ws.on('ai_detections', (payload) => {
+    const offDetections = on('ai_detections', (payload) => {
       if (cameraId && payload.camera_id !== cameraId) return;
       if (!Array.isArray(payload.boxes)) return;
       lastDetections = performance.now();
@@ -104,7 +121,7 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
     });
 
     // Only for detectors that send no live boxes: events are saved later and less often
-    const offEvents = ws.on('detection_event', (payload) => {
+    const offEvents = on('detection_event', (payload) => {
       const evt = payload?.event;
       if (!evt || (cameraId && evt.camera_id !== cameraId)) return;
       if (performance.now() - lastDetections < 60000) return;
@@ -117,7 +134,7 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
       offDetections();
       offEvents();
     };
-  }, [ws, cameraId]);
+  }, [on, cameraId]);
 
   useEffect(() => {
     const update = () => applyDelay(enabled ? wanted.current.delay : 0);
@@ -148,13 +165,26 @@ export function useBoxTimeline({ ws, cameraId, enabled, videoRef, pcRef, hlsRef 
     const list = entries.current;
     if (list.length === 0) return [];
     const now = performance.now();
-    const shown = now - videoLag();
+    const shown = now - videoLag() + LEAD_MS;
     let i = list.length - 1;
     while (i >= 0 && list[i].at > shown) i--;
     if (i < 0) return [];
     const from = list[i];
     const to = list[i + 1];
-    if (!to) return shown - from.at < HOLD_MS ? from.boxes : [];
+    if (!to) {
+      if (shown - from.at >= HOLD_MS) return [];
+      const before = list[i - 1];
+      const gap = before ? from.at - before.at : 0;
+      if (gap <= 0 || gap > MAX_GLIDE_MS) return from.boxes;
+      const ahead = Math.min(MAX_GUESS_MS, shown - from.at) / gap;
+      return from.boxes.map((box) => {
+        const old = before.boxes.find((b) => b.id === box.id);
+        if (!old || centerDistance(old, box) < GUESS_MIN_MOVE) return box;
+        const dx = box.x + box.w / 2 - old.x - old.w / 2;
+        const dy = box.y + box.h / 2 - old.y - old.h / 2;
+        return { ...box, x: box.x + dx * ahead, y: box.y + dy * ahead };
+      });
+    }
     const span = to.at - from.at;
     if (span > MAX_GLIDE_MS) return shown - from.at < HOLD_MS ? from.boxes : [];
     const share = Math.min(1, Math.max(0, (shown - from.at) / span));

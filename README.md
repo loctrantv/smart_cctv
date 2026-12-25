@@ -114,7 +114,8 @@ Truy cập hệ thống tại: **`http://<server-ip>:3001`** (hoặc cấu hình
 - **Luồng phụ cho AI**: trong form thêm/sửa camera, nhập **RTSP luồng phụ** (sub-stream độ phân giải thấp của camera, cần cùng góc nhìn với luồng chính; hình bị nén sang tỷ lệ khác như 704×576 được tự kéo lại đúng tỷ lệ, và luồng phụ đã được camera xoay sẵn 90° cũng được nhận ra). AI đọc luồng phụ, còn xem trực tiếp và ghi hình vẫn dùng luồng chính. Nếu luồng phụ lỗi, AI tự chuyển sang luồng chính.
 - **Chu kỳ quét**: chỉnh tại **Cài đặt → Phát hiện AI**, khuyến nghị `500` ms. Từ `2000` ms trở lên, FFmpeg chỉ giải mã keyframe nên nhẹ hơn nhưng phản hồi chậm hơn.
 - YOLO chỉ chạy khi có chuyển động (riêng từng mắt với camera 2 mắt), kèm quét định kỳ 5–10 giây/lần.
-- **Ghi hình theo sự kiện**: video tự kéo dài khi đối tượng còn trong khung hình, rồi ghi thêm khoảng thời gian đã cài. Video dài hơn thời lượng phân đoạn sẽ được tách sang file tiếp theo. Xe đứng yên quá 5 giây được coi là đang đỗ: không tạo sự kiện và không kéo dài video cho đến khi chạy đi (cảnh báo lảng vảng chỉ báo một lần).
+- **Ghi hình theo sự kiện**: video tự kéo dài khi đối tượng còn trong khung hình, rồi ghi thêm khoảng thời gian đã cài. Video dài hơn thời lượng phân đoạn sẽ được tách sang file tiếp theo. Xe đứng yên quá 5 giây được coi là đang đỗ: không tạo sự kiện và không kéo dài video cho đến khi chạy đi (cảnh báo lảng vảng chỉ báo một lần). "Người" hoặc "động vật" không hề nhúc nhích trong 60 giây (10 giây nếu nằm trên xe đang đỗ, ví dụ nón bảo hiểm trên xe máy) cũng không tạo sự kiện.
+- **Khung nhận dạng khớp với hình**: AI cần thời gian xử lý, nên trình duyệt giữ hình WebRTC lại đúng bằng khoảng đó (tối đa 2 giây, chỉ ở camera đang có khung). Cần xem hình tức thời thì tắt nút hiện khung AI trên video.
 
 > Backend Node.js (`server/`) chưa hỗ trợ các tính năng này; nếu dùng nó, hãy giữ chu kỳ quét khoảng `3000` ms.
 
@@ -125,7 +126,7 @@ Mở camera → **Vùng & AI**:
 - **Cần phát hiện gì**: dùng cài đặt chung, hoặc chọn riêng cho camera đó. Người, phương tiện và động vật là một lựa chọn chung (cùng model YOLO); Khuôn mặt và Biển số bật riêng vì dùng thêm model; Chuyển động không cần model.
 - **Lưu video khi phát hiện**: áp dụng cho cả đối tượng AI lẫn chuyển động; chọn riêng cho từng camera hoặc theo công tắc chung trong **Cài đặt → Phát hiện AI**.
 - **Ghi trước khi phát hiện**: camera có lưu video sự kiện giữ sẵn 10 giây gần nhất trong RAM (0–15 giây, chỉnh trong **Cài đặt → Phát hiện AI**) và ghép vào đầu video. Video được sao chép, không giải mã, nên hầu như không tốn CPU.
-- **Chuyển động liên tục tối thiểu**: cùng một vật phải di chuyển liên tục 1 giây (chỉnh được) mới báo và quay video.
+- **Chuyển động liên tục tối thiểu**: cùng một vật phải di chuyển liên tục 1 giây (chỉnh được) mới báo và quay video. Vật chỉ lay tại chỗ (cành cây), vệt đèn xe và bóng đổ được bỏ qua.
 - **AI và chuyển động độc lập**: bật được cùng lúc, mỗi bên có giãn cách chống spam riêng. Chuyển động của đối tượng AI đã nhận ra không báo lặp lại. AI luôn chạy cả ngày.
 - **Khung giờ báo chuyển động**: chọn chung trong Cài đặt hoặc riêng cho từng camera, có thể qua đêm (ví dụ `18:00`–`06:00`), theo giờ của máy chủ (kiểm tra bằng `timedatectl`). Ngoài khung giờ, camera chỉ bật Chuyển động sẽ ngừng giải mã luồng.
 - **Vùng giám sát**: vẽ chữ nhật hoặc đa giác (tối đa 24 góc), sau đó kéo để dời, chỉnh, thêm hoặc xóa góc. `Ctrl+Z` hoàn tác, `Delete` xóa, `Esc` hủy.

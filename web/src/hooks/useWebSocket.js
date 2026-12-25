@@ -1,8 +1,7 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 
 export function useWebSocket(token) {
   const [connected, setConnected] = useState(false);
-  const [lastEvent, setLastEvent] = useState(null);
   const wsRef = useRef(null);
   const listenersRef = useRef(new Map());
 
@@ -38,7 +37,6 @@ export function useWebSocket(token) {
       ws.onmessage = (msg) => {
         try {
           const data = JSON.parse(msg.data);
-          setLastEvent(data);
           const listeners = listenersRef.current.get(data.type);
           if (listeners) listeners.forEach((fn) => fn(data));
           const allListeners = listenersRef.current.get('*');
@@ -63,5 +61,7 @@ export function useWebSocket(token) {
     return () => listenersRef.current.get(type)?.delete(callback);
   }, []);
 
-  return { connected, lastEvent, on };
+  // Messages arrive many times per second: they go to the listeners only, and the returned object
+  // stays the same, so that they neither re-render the app nor make it subscribe again
+  return useMemo(() => ({ connected, on }), [connected, on]);
 }
